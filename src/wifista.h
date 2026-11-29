@@ -37,6 +37,8 @@ bool        wifiStaRadioOn();        /* 射频正在被 STA 用（连接中/已�
 bool        wifiStaConnected();
 const char *wifiStaCurSsid();
 const char *wifiStaIp();
+int         wifiStaRssi();          /* dBm，没连返回 0 */
+int         wifiStaLastStatus();    /* WL_* 状态码，诊断用 */
 int         wifiStaStateText(char *buf, size_t n);  /* 写状态文案，返回状态码 */
 bool        wifiStaConnecting();
 

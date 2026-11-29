@@ -2082,6 +2082,15 @@ static void handleCmd(char *cmd) {
     if (!wifiStaConnected()) logf("[ntp] no wifi\n");
     else logf("[ntp] %s\n", wifiTimeSync() ? "ok" : "fail");
   }
+  else if (!strcasecmp(cmd, "wifi")) {
+    char st[12];
+    int code = wifiStaStateText(st, sizeof(st));
+    logf("sta %s(%d) '%s' ip %s rssi%d wl%d\n", st, code,
+         wifiStaCurSsid(), wifiStaIp(), wifiStaRssi(), wifiStaLastStatus());
+    for (int i = 0; i < wifiStaCount(); i++)
+      logf("  %d '%s'\n", i, wifiStaSsid(i));
+    if (ttIsRemote()) logf("  tt %s\n", ttRemoteUrl());
+  }
   else if (!strcasecmp(cmd, "contrast") && args) {
     int v = (int)strtol(args, NULL, 0);
     if (v >= 1 && v <= BR_N) {

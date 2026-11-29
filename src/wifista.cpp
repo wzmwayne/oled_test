@@ -46,7 +46,7 @@ static bool     gNeedSync = false;
 static char     gCur[WF_SSID_MAX + 1] = "";
 static char     gIp[16] = "-";
 
-static const uint32_t CONN_MS = 15000;
+static const uint32_t CONN_MS = 25000;   /* 有的路由器 DHCP 慢，给足时间 */
 
 static void copyStr(char *dst, size_t n, const char *src) {
   if (!src) src = "";
@@ -173,6 +173,13 @@ bool wifiStaRadioOn() { return gState == WS_CONN || gState == WS_OK; }
 const char *wifiStaCurSsid() { return gCur; }
 const char *wifiStaIp() { return gIp; }
 
+int wifiStaRssi() {
+  if (gState != WS_OK) return 0;
+  int r = (int)WiFi.RSSI();
+  return r < 0 ? r : 0;
+}
+int wifiStaLastStatus() { return (int)WiFi.status(); }
+
 int wifiStaStateText(char *buf, size_t n) {
   const char *s;
   switch (gState) {
@@ -248,10 +255,16 @@ void wifiStaPoll() {
   if ((int32_t)(millis() - gDeadline) >= 0) {
     appLog("[sta] fail %s st%d\n", gCur, (int)st);
     gState = WS_FAIL;
-    gCur[0] = 0;
-    copyStr(gIp, sizeof(gIp), "-");
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
+    if (gTrying + 1 < gSavedN) {          /* 还有下一个已保存的网，接着试 */
+      appLog("[sta] next %d\n", gTrying + 1);
+      wifiStaConnectIndex(gTrying + 1);
+      return;
+    }
+    gTrying = -1;
+    gCur[0] = 0;
+    copyStr(gIp, sizeof(gIp), "-");
   }
 }
 
@@ -299,48 +312,150 @@ int wifiStaScanRssi(int i) { return (i >= 0 && i < gScanN) ? gScan[i].rssi : -12
 bool wifiStaScanOpen(int i) { return (i >= 0 && i < gScanN) ? (gScan[i].open != 0) : true; }
 
 /* ==================== SNTP ==================== */
-bool wifiTimeSync() {
-  if (gState != WS_OK) return false;
-  if (ESP.getFreeHeap() < 40000) return false;
-
-  /* 有些内网只放行国内源：pool.ntp.org 解析不到就换 ntp.aliyun.com */
-  IPAddress ip;
-  const char *hosts[2] = { "pool.ntp.org", "ntp.aliyun.com" };
-  bool resolved = false;
-  for (int i = 0; i < 2 && !resolved; i++) {
-    resolved = WiFi.hostByName(hosts[i], ip) && ip != IPAddress(0, 0, 0, 0);
-    if (!resolved) appLog("[ntp] dns %s fail\n", hosts[i]);
-  }
-  if (!resolved) return false;
-
+/* 发一次 SNTP 查询，2 秒内没回就再发一次；返回 UTC 秒，失败 0 */
+static uint32_t ntpQuery(const IPAddress &ip, uint32_t ms) {
   WiFiUDP udp;
-  if (!udp.begin(2390)) return false;
+  if (!udp.begin(2390)) { appLog("[ntp] udp begin fail\n"); return 0; }
+
   uint8_t pkt[48];
   memset(pkt, 0, sizeof(pkt));
   pkt[0] = 0x1B;                       /* LI=0 VN=3 Mode=3(client) */
-  udp.beginPacket(ip, 123);
-  udp.write(pkt, sizeof(pkt));
-  udp.endPacket();
 
   uint32_t t0 = millis();
-  bool ok = false;
   uint32_t secs = 0;
-  while ((uint32_t)(millis() - t0) < 3000) {
-    int sz = udp.parsePacket();
-    if (sz >= 48) {
+  int sent = 0;
+  while ((uint32_t)(millis() - t0) < ms) {
+    uint32_t el = millis() - t0;
+    if (sent < 2 && (sent == 0 || el > 1200)) {     /* 第一个包可能被丢，再补一个 */
+      udp.beginPacket(ip, 123);
+      udp.write(pkt, sizeof(pkt));
+      udp.endPacket();
+      sent++;
+    }
+    if (udp.parsePacket() >= 48) {
       if (udp.read(pkt, sizeof(pkt)) >= 48) {
-        secs = ((uint32_t)pkt[40] << 24) | ((uint32_t)pkt[41] << 16) |
-               ((uint32_t)pkt[42] << 8)  |  (uint32_t)pkt[43];
-        secs -= 2208988800u;           /* 1900->1970 */
-        ok = (secs > 1600000000u);     /* 2020-09 之后才算有效，防止包没填 */
+        /* 只认服务端回包（mode=4），transmit timestamp 在第 40 字节 */
+        uint8_t mode = pkt[0] & 0x07;
+        uint32_t s = ((uint32_t)pkt[40] << 24) | ((uint32_t)pkt[41] << 16) |
+                     ((uint32_t)pkt[42] << 8)  |  (uint32_t)pkt[43];
+        if (mode == 4 && s > 2208988800u && (s - 2208988800u) > 1700000000u) {
+          secs = s - 2208988800u;      /* 1900->1970 */
+          break;
+        }
+        appLog("[ntp] bad reply m%u s%u\n", (unsigned)mode, (unsigned)s);
       }
-      break;
     }
     delay(20);
   }
   udp.stop();
-  if (!ok) return false;
-  return appRtcWriteUnix(secs);
+  return secs;
+}
+
+/* ---- HTTP Date 兜底：有些网络把 UDP 123 封了 ---- */
+static int32_t daysFromYmd(int y, int m, int d) {
+  y -= (m <= 2);
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
+  unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097 + (int32_t)doe - 719468;
+}
+
+/* " Wed, 29 Nov 2026 05:30:00 GMT" -> UTC 秒 */
+static uint32_t parseRfc1123(const char *s) {
+  static const char *MON[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+  if (!s) return 0;
+  const char *comma = strchr(s, ',');
+  if (!comma) return 0;
+  const char *p = comma + 1;
+  while (*p == ' ') p++;
+  int d = atoi(p);
+  while (*p && *p != ' ') p++;
+  while (*p == ' ') p++;
+  int m = 0;
+  for (int i = 0; i < 12; i++) if (!strncmp(p, MON[i], 3)) { m = i + 1; break; }
+  if (!m) return 0;
+  while (*p && *p != ' ') p++;
+  while (*p == ' ') p++;
+  int y = atoi(p);
+  while (*p && *p != ' ') p++;
+  while (*p == ' ') p++;
+  int hh = atoi(p), mi = 0, ss = 0;
+  if (p[2] == ':' && p[5] == ':') { mi = atoi(p + 3); ss = atoi(p + 6); }
+  if (d < 1 || d > 31 || y < 2020 || y > 2100) return 0;
+  int32_t days = daysFromYmd(y, m, d);
+  return (uint32_t)((int64_t)days * 86400 + hh * 3600 + mi * 60 + ss);
+}
+
+/* 从 HTTP 响应的 Date 头取时间；这里连的是明文 80 端口 */
+static uint32_t httpDateEpoch(const char *host) {
+  WiFiClient c;
+  c.setTimeout(8);
+  if (!c.connect(host, 80)) { appLog("[ntp] http conn %s fail\n", host); return 0; }
+  c.print("GET / HTTP/1.0\r\nHost: ");
+  c.print(host);
+  c.print("\r\nUser-Agent: oled-panel\r\n\r\n");
+
+  char date[48] = {0};
+  for (int i = 0; i < 24; i++) {
+    String line = c.readStringUntil('\n');
+    if (!line.length()) break;
+    if (!strncasecmp(line.c_str(), "Date:", 5)) {
+      snprintf(date, sizeof(date), "%s", line.c_str() + 5);
+      break;
+    }
+    if (line.length() > 200) break;
+  }
+  c.stop();
+  return date[0] ? parseRfc1123(date) : 0;
+}
+
+bool wifiTimeSync() {
+  if (gState != WS_OK) { appLog("[ntp] no link\n"); return false; }
+  if (ESP.getFreeHeap() < 40000) { appLog("[ntp] low heap\n"); return false; }
+
+  uint32_t secs = 0;
+
+  /* 先按域名来；一台不行就换下一台 */
+  static const char *SRV[2] = { "pool.ntp.org", "ntp.aliyun.com" };
+  for (int s = 0; s < 2 && !secs; s++) {
+    IPAddress ip;
+    if (!WiFi.hostByName(SRV[s], ip) || ip == IPAddress(0, 0, 0, 0)) {
+      appLog("[ntp] dns %s fail\n", SRV[s]);
+      continue;
+    }
+    secs = ntpQuery(ip, 4000);
+    if (!secs) appLog("[ntp] no reply %s %s\n", SRV[s], ip.toString().c_str());
+  }
+
+  /* 域名解析都挂了就直接打到已知 IP（阿里云 NTP） */
+  if (!secs) {
+    static const uint8_t RAW[2][4] = { { 203, 107, 6, 88 }, { 120, 25, 115, 20 } };
+    for (int i = 0; i < 2 && !secs; i++) {
+      IPAddress ip(RAW[i][0], RAW[i][1], RAW[i][2], RAW[i][3]);
+      secs = ntpQuery(ip, 4000);
+      if (!secs) appLog("[ntp] no reply %s\n", ip.toString().c_str());
+    }
+  }
+
+  if (secs) {
+    bool ok = appRtcWriteUnix(secs);
+    appLog("[ntp] sntp %s ts%u\n", ok ? "ok" : "rtc fail", (unsigned)secs);
+    if (ok) return true;
+  }
+
+  /* UDP 被封的网络：退一步用 HTTP 的 Date 头 */
+  if (ESP.getFreeHeap() < 40000) return false;
+  static const char *WEB[2] = { "www.baidu.com", "www.qq.com" };
+  for (int i = 0; i < 2; i++) {
+    uint32_t t = httpDateEpoch(WEB[i]);
+    if (!t) { appLog("[ntp] http %s fail\n", WEB[i]); continue; }
+    bool ok = appRtcWriteUnix(t);
+    appLog("[ntp] http %s ts%u %s\n", WEB[i], (unsigned)t, ok ? "ok" : "rtc fail");
+    if (ok) return true;
+  }
+  return false;
 }
 
 /* ==================== HTTP 下载 ==================== */
