@@ -144,7 +144,7 @@ static int lz4Decode(const uint8_t *src, int srcLen, uint8_t *dst, int dstCap) {
 static int inflateRaw(const uint8_t *src, int srcLen, uint8_t *dst, int dstCap) {
   if (!gTinf) {
     gTinf = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor));
-    if (!gTinf) { appLog("[阅读] tinfl 状态分配失败\r\n"); return -1; }
+    if (!gTinf) { appLog("[rd] no mem\n"); return -1; }
   }
   tinfl_init(gTinf);
   size_t inLen = (size_t)srcLen, outLen = (size_t)dstCap;
@@ -604,9 +604,9 @@ void rdScan() {
   }
   if (changed) progSave(doc);
 
-  appLog("[阅读] 书目 %d 本\r\n", gBookN);
+  appLog("[rd] %d books\n", gBookN);
   for (int i = 0; i < gBookN; i++)
-    appLog("[阅读]   %d) %s  %u B  %d%%\r\n", i, gBooks[i],
+    appLog("[rd] %d %s %uB %d%%\n", i, gBooks[i],
            (unsigned)gBookSize[i], rdBookPercent(i));
 }
 
@@ -670,7 +670,7 @@ bool rdOpenIndex(int i) {
   snprintf(path, sizeof(path), RD_DIR "/%s", gBooks[i]);
   gFile = LittleFS.open(path, "r");
   if (!gFile) {
-    appLog("[阅读] 打不开 %s\r\n", path);
+    appLog("[rd] open fail %s\n", path);
     return false;
   }
 
@@ -690,7 +690,7 @@ bool rdOpenIndex(int i) {
     /* 头部三种布局统一走 ezbHeader()，旧 20/16 字节头的书照样能打开 */
     EzbHdr hd;
     if (!ezbHeader(gFile, &hd)) {
-      appLog("[阅读] %s 是 EZZB 但头部损坏\r\n", gName);
+      appLog("[rd] %s bad hdr\n", gName);
       gFile.close();
       return false;
     }
@@ -699,14 +699,14 @@ bool rdOpenIndex(int i) {
     size_t want = (size_t)(hd.cnt + 1) * sizeof(uint32_t);
     uint32_t *off = (uint32_t *)malloc(want);
     if (!off) {
-      appLog("[阅读] 偏移表内存不够（%u 块）\r\n", (unsigned)hd.cnt);
+      appLog("[rd] no mem %u blk\n", (unsigned)hd.cnt);
       gFile.close();
       return false;
     }
     gFile.seek(hd.offBase);
     if (gFile.read((uint8_t *)off, want) != want) {
       free(off);
-      appLog("[阅读] %s 偏移表读不出来\r\n", gName);
+      appLog("[rd] %s off fail\n", gName);
       gFile.close();
       return false;
     }
@@ -718,7 +718,7 @@ bool rdOpenIndex(int i) {
     }
     if (!good || off[0] != hd.offBase + 4 * (hd.cnt + 1) || off[hd.cnt] != fsz) {
       free(off);
-      appLog("[阅读] %s 的 EZZB 偏移表越界\r\n", gName);
+      appLog("[rd] %s off oob\n", gName);
       gFile.close();
       return false;
     }
@@ -732,7 +732,7 @@ bool rdOpenIndex(int i) {
 
     char bt[RD_TITLE_MAX];
     metaGet(gFile, hd, "title", bt, sizeof(bt));
-    appLog("[阅读] EZZB algo=%s 块=%u 块数=%u 元数据=%u%s%s\r\n",
+    appLog("[rd] %s %u/%u m%u%s%s\n",
            gAlgo == 1 ? "deflate" : "lz4", (unsigned)gBlkSize, (unsigned)gBlkCount,
            (unsigned)hd.metaLen, bt[0] ? " 书名=" : "", bt);
   }
@@ -745,7 +745,7 @@ bool rdOpenIndex(int i) {
   gStart = gBookPos[i];
   if (gStart >= gSize) gStart = 0;
   layout(gStart);
-  appLog("[阅读] 打开 %s  %u 字节  从 %u 继续  %d%%\r\n",
+  appLog("[rd] open %s %uB @%u %d%%\n",
          gName, (unsigned)gSize, (unsigned)gStart, rdPercent());
   return true;
 }
@@ -763,7 +763,7 @@ void rdForget(const char *name) {
   if (m[name].is<JsonVariant>()) {
     m.remove(name);
     progSave(doc);
-    appLog("[阅读] 已清除 %s 的进度\r\n", name);
+    appLog("[rd] clr %s\n", name);
   }
   rdScan();
 }

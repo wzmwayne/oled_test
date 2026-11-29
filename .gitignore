@@ -3,3 +3,4 @@ tools/__pycache__/
 *.pyc
 *.prev
 pv/font_wqy14.h
+src/webpage_gz.h

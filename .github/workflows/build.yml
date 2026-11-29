@@ -69,6 +69,9 @@ jobs:
       - name: Patch platform.txt for ccache
         run: python3 tools/patch_ccache.py
 
+      - name: Pack web page
+        run: python3 tools/pack_page.py
+
       - name: Compile
         run: |
           ccache -z

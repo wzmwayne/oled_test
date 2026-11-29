@@ -61,33 +61,13 @@ static int gTzHour = 8;
 
 /* C3 SuperMini 板载 LED 在 GPIO8，低电平点亮。
  * 启动后闪 3 秒作为开机指示，然后熄灭。 */
-/* SSD1306 对比度 0x00-0xFF。0xCF 偏亮刺眼，降到 0x7F（手册默认）。
- * 嫌暗就调 0x9F，嫌亮就调 0x5F。 */
-#define OLED_CONTRAST 0x7F
-#define BR_LEVELS    100    /* 用户档位 0..100，0 最暗 */
-#define BR_STEP      2
-#define BR_REG_SAVE_MIN 10  /* 寄存器值低于这个数只在本次运行生效，不写 flash */
 
-/* gamma 2.2 查表：0..100 档 -> 寄存器比例 0..1（放大 1000 倍取整）。
- * 用表代替 pow()：省掉 libm 的 pow 实现（约 4.5KB flash），
- * 也避免在中断/绘制路径里做浮点。 */
-static const uint16_t gGammaTab[BR_LEVELS + 1] = {
-     0,    0,    0,    0,    1,    1,    2,    3,    4,    5,
-     6,    8,    9,   11,   13,   15,   18,   20,   23,   26,
-    29,   32,   36,   39,   43,   47,   52,   56,   61,   66,
-    71,   76,   82,   87,   93,   99,  106,  112,  119,  126,
-   133,  141,  148,  156,  164,  173,  181,  190,  199,  208,
-   218,  227,  237,  247,  258,  268,  279,  290,  302,  313,
-   325,  337,  349,  362,  375,  388,  401,  414,  428,  442,
-   456,  471,  485,  500,  516,  531,  547,  563,  579,  595,
-   612,  629,  646,  664,  681,  699,  718,  736,  755,  774,
-   793,  813,  832,  852,  873,  893,  914,  935,  957,  978,
-  1000,
-};
-
-static int      gBright       = 72;   /* 用户档位（不是寄存器值） */
-static bool     gContrastDirty = false;
-static uint32_t gContrastSaveAt = 0;
+/* 屏幕亮度：只有 5 档，直接写 SSD1306 的对比度寄存器 0x81。
+ * 这块屏对低端不敏感，0x08 和 0x20 几乎看不出差别，所以档位拉开写死，
+ * 不做 gamma、不做百分比换算，0 键降一档、1 键升一档，立即存 NVS。 */
+static const uint8_t BR_REG[5] = { 0x08, 0x30, 0x60, 0x90, 0xCF };
+#define BR_N 5
+static int      gBrIdx        = 2;    /* 0..4，对应 BR_REG[] */
 
 #define LED_PIN   8
 #define LED_ON    LOW
@@ -346,7 +326,7 @@ static bool fontLoadBlock(int b) {
   if (!gFontHdr || b < 0 || b >= gFontHdr->block_count) return false;
   if (!gFontTinf) {
     gFontTinf = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor));
-    if (!gFontTinf) { logf("[字库] tinfl 状态分配失败\r\n"); return false; }
+    if (!gFontTinf) { logf("[font] no mem\n"); return false; }
   }
   const wqy14_blk_t *e = &gBlkIdx[b];
   uint32_t off = e->rel_off;
@@ -364,7 +344,7 @@ static bool fontLoadBlock(int b) {
   if (st != TINFL_STATUS_DONE || cnt == 0 || cnt > WQY14_BLOCK_GLYPHS) {
     gBlkCur = -1;
     if (gFontBlkFail < 3)      /* 只报前几次，别刷屏 */
-      logf("[字库] 块 %d 解压失败 st=%d out=%u\r\n", b, (int)st, (unsigned)outLen);
+      logf("[font] blk%d fail st%d %u\n", b, (int)st, (unsigned)outLen);
     gFontBlkFail++;
     return false;
   }
@@ -378,14 +358,14 @@ static bool fontMount() {
   const esp_partition_t *p = esp_partition_find_first(
       ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "font");
   if (!p) {
-    logf("[字库] 找不到 font 分区（分区表或字库没刷）\r\n");
+    logf("[font] no partition\n");
     return false;
   }
   const void *ptr = nullptr;
   esp_err_t err = esp_partition_mmap(p, 0, p->size,
                                      ESP_PARTITION_MMAP_DATA, &ptr, &gFontMap);
   if (err != ESP_OK || ptr == nullptr) {
-    logf("[字库] mmap 失败 err=%d\r\n", (int)err);
+    logf("[font] mmap %d\n", (int)err);
     return false;
   }
 
@@ -404,20 +384,16 @@ static bool fontMount() {
             && (uint32_t)h->data_off + h->data_len <= p->size;
 
   if (!ok) {
-    logf("[字库] 分区内容与固件不匹配（magic=%02X%02X%02X%02X ver=%u 需要 3 tierA=%u/%u total=%u/%u）\r\n",
+    logf("[font] bad magic=%c%c%c%c ver%u tA%u/%u tot%u/%u\n",
          h->magic[0], h->magic[1], h->magic[2], h->magic[3], h->ver,
          h->tier_a_count, WQY14_TIER_A, h->total_count, WQY14_COUNT);
-    if (h->ver == 2)
-      logf("[字库] 这是旧版容器（块表存的是 count），必须刷整包换字库，只刷 app 不够\r\n");
-    else
-      logf("[字库] 很可能是整包把 font.bin 写到了旧偏移，请重刷 full 镜像\r\n");
     gFontOk = false;
     return false;
   }
 
   gFontLegacy = (h->ver == 2);
   if (gFontLegacy)
-    logf("[字库] 旧版容器（块表存 count），按旧规则兼容读取；部分符号会缺失，请刷整包\r\n");
+    logf("[font] legacy ver2\n");
 
   gFontHdr  = h;
   gTierA    = (const wqy14_glyph_t *)(base + h->tier_a_off);
@@ -426,7 +402,7 @@ static bool fontMount() {
   gBlkCur   = -1;
   gFontOk   = true;
 
-  logf("[字库] mmap %u KB @0x%06X, tierA %u + tierB %u = %u 字形, %u 块 %u KB\r\n",
+  logf("[font] %uKB tA%u tB%u %u块\n",
        (unsigned)(p->size / 1024), (unsigned)p->address,
        h->tier_a_count, h->tier_b_count, h->total_count,
        h->block_count, (unsigned)(h->data_len / 1024));
@@ -555,268 +531,43 @@ static void drawLoading(const char *title, const char *msg, uint16_t tick) {
     fillRect(px, trackY + 1, px, trackY + trackH - 2);
   }
 }
-/* ---------- 屏幕亮度（对比度 0x81） ----------
- * 寄存器 0..255 与人眼感知不是线性的：低端挤在一起，高端又差很多。
- * 所以对外只暴露 0..100 档，按 gamma 2.2 映射到寄存器，
- * 这样低亮度区间每一档都能看出区别（第 1 档约 1，第 10 档约 16）。 */
-static uint8_t brightToReg(int lv) {
-  if (lv <= 0) return 1;
-  if (lv > BR_LEVELS) lv = BR_LEVELS;
-  if (lv <= 0)   return 0;
-  if (lv >= BR_LEVELS) return 255;
-  int v = (255 * gGammaTab[lv] + 500) / 1000;
-  if (v < 1) v = 1;
-  if (v > 255) v = 255;
-  return (uint8_t)v;
-}
-
-/* 反向映射，给串口 contrast 命令用 */
-static int regToBright(int reg) {
-  if (reg <= 0) return 0;
-  if (reg > 255) reg = 255;
-  /* 反查：从表里找最接近的档位（代替 pow(reg/255, 1/2.2)） */
-  int best = 0, bd = 9999;
-  for (int i = 0; i <= BR_LEVELS; i++) {
-    int d2 = (255 * gGammaTab[i] + 500) / 1000 - (int)reg;
-    if (d2 < 0) d2 = -d2;
-    if (d2 < bd) { bd = d2; best = i; if (!d2) break; }
-  }
-  int lv = best;
-  if (lv < 0) lv = 0;
-  if (lv > BR_LEVELS) lv = BR_LEVELS;
-  return lv;
-}
+/* ---------- 屏幕亮度（对比度 0x81） ---------- */
+static uint8_t brReg() { return BR_REG[gBrIdx]; }
 
 static void contrastApply() {
-  uint8_t seq[2] = { 0x81, brightToReg(gBright) };   /* 0x81 后面必须紧跟亮度值 */
+  uint8_t seq[2] = { 0x81, brReg() };      /* 0x81 后面必须紧跟亮度值 */
   oledCmdSeq(seq, sizeof(seq));
-}
-
-static void contrastLoad() {
-  Preferences p;
-  p.begin("cfg", true);
-  int v = p.getInt("br", -1);       /* 新键 "br"：用户档位；旧的 "bl" 是寄存器值，不兼容 */
-  p.end();
-  if (v >= 0 && v <= BR_LEVELS) gBright = v;
 }
 
 static void contrastSave() {
   Preferences p;
   p.begin("cfg", false);
-  p.putInt("br", gBright);
+  p.putInt("br5", gBrIdx);
   p.end();
-  gContrastDirty = false;
 }
 
-/* 0 键减、1 键加；连按或长按都按步长走 */
+static void contrastLoad() {
+  Preferences p;
+  p.begin("cfg", true);
+  int v = p.getInt("br5", -1);
+  p.end();
+  if (v >= 0 && v < BR_N) gBrIdx = v;
+}
+
+/* 0 键减、1 键加；到端点就停，改完立刻落盘 */
 static void contrastStep(int dir) {
-  int lv = gBright + dir * BR_STEP;
-  if (lv < 0) lv = 0;
-  if (lv > BR_LEVELS) lv = BR_LEVELS;
-  if (lv == gBright) return;
-  gBright = lv;
+  int idx = gBrIdx + dir;
+  if (idx < 0) idx = 0;
+  if (idx >= BR_N) idx = BR_N - 1;
+  if (idx == gBrIdx) return;
+  gBrIdx = idx;
   contrastApply();
-
-  char b[32];
-  if (brightToReg(gBright) < BR_REG_SAVE_MIN) {
-    /* 寄存器打到 10 以下就是"关了灯看"的临时状态，别存成开机值 ——
-     * 否则下次开机几乎黑屏，还会以为设备坏了。松手也不落盘，
-     * 重启回到上次寄存器 >= 10 的档位。 */
-    gContrastDirty = false;
-    snprintf(b, sizeof(b), "亮度 %d%% → 0x%02X（临时，不保存）", gBright, brightToReg(gBright));
-  } else {
-    gContrastDirty  = true;
-    gContrastSaveAt = millis() + 700;   /* 松手 0.7s 后再写，避开连按 */
-    snprintf(b, sizeof(b), "亮度 %d%% → 0x%02X", gBright, brightToReg(gBright));
-  }
-  appToast(b, 900);
+  contrastSave();
+  char b[16];
+  snprintf(b, sizeof(b), "L%d %02X", gBrIdx + 1, brReg());
+  toast(b, 800);
 }
 
-static void drawCenterScaled(int y, const char *s, uint8_t sc) {
-  int x = (SCREEN_W - textWidthScaled(s, sc)) / 2;
-  drawTextMode(x < 0 ? 0 : x, y, s, sc, true);
-}
-
-/* ==================== DS3231 ==================== */
-static inline uint8_t bcd2dec(uint8_t b) { return (b >> 4) * 10 + (b & 0x0F); }
-static inline uint8_t dec2bcd(uint8_t d) { return ((d / 10) << 4) | (d % 10); }
-
-static int weekdayFromDate(int y, int m, int d) {
-  static const int t[] = {0,3,2,5,0,3,5,1,4,6,2,4};
-  if (m < 3) y -= 1;
-  return (y + y/4 - y/100 + y/400 + t[m-1] + d) % 7;
-}
-static const char *WEEK_CN[7] = {"日","一","二","三","四","五","六"};
-
-/* weekdayFromDate 返回 0=周日，而课表/APP 的 day 是 1=周一…7=周日。
-   这里统一换算，别在各处再拍 +1。 */
-static int weekdayIso(int y, int m, int d) {
-  int w = weekdayFromDate(y, m, d);
-  return w == 0 ? 7 : w;
-}
-
-static bool dsReadRaw(uint8_t reg, uint8_t *out, uint8_t len) {
-  Wire.beginTransmission(DS3231_ADDR);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((uint8_t)DS3231_ADDR, len) != len) return false;
-  for (uint8_t i = 0; i < len; i++) out[i] = Wire.read();
-  return true;
-}
-static bool dsWriteRaw(uint8_t reg, const uint8_t *in, uint8_t len) {
-  Wire.beginTransmission(DS3231_ADDR);
-  Wire.write(reg);
-  for (uint8_t i = 0; i < len; i++) Wire.write(in[i]);
-  return Wire.endTransmission() == 0;
-}
-static bool dsReadTime(RtcTime &t) {
-  uint8_t b[7];
-  if (!dsReadRaw(0x00, b, 7)) return false;
-  t.second = bcd2dec(b[0] & 0x7F);
-  t.minute = bcd2dec(b[1] & 0x7F);
-  t.hour   = bcd2dec(b[2] & 0x3F);
-  t.day    = bcd2dec(b[4] & 0x3F);
-  t.month  = bcd2dec(b[5] & 0x1F);
-  t.year   = 2000 + bcd2dec(b[6]);
-  return true;
-}
-/* Unix 时间戳（客户端已按本地时区加好偏移）<-> DS3231 本地时间 */
-static bool dsWriteTimeRaw(const RtcTime &t);
-static bool dsReadTime(RtcTime &t);
-static bool dsReadTimeFwd(RtcTime &t);
-
-bool appRtcWriteUnix(uint32_t ts) {
-  /* 入参是 UTC 秒；RTC 存本地时间，所以先加上时区偏移 */
-  time_t tt = (time_t)((int32_t)ts + (int32_t)gTzHour * 3600);
-  struct tm tmv;
-  gmtime_r(&tt, &tmv);
-  RtcTime rt;
-  rt.year   = (uint16_t)(tmv.tm_year + 1900);
-  rt.month  = (uint8_t)(tmv.tm_mon + 1);
-  rt.day    = (uint8_t)tmv.tm_mday;
-  rt.hour   = (uint8_t)tmv.tm_hour;
-  rt.minute = (uint8_t)tmv.tm_min;
-  rt.second = (uint8_t)tmv.tm_sec;
-  bool ok = dsWriteTimeRaw(rt);
-  return ok;
-}
-
-/* newlib 没暴露 timegm，自己按 Howard Hinnant 算法算距 1970-01-01 的天数 */
-static int32_t daysFromEpoch(int y, int m, int d) {
-  y -= (m <= 2);
-  int era = (y >= 0 ? y : y - 399) / 400;
-  unsigned yoe = (unsigned)(y - era * 400);
-  unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
-  unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-  return era * 146097 + (int)doe - 719468;
-}
-
-bool appRtcReadUnix(uint32_t *ts) {
-  RtcTime t;
-  if (!dsReadTimeFwd(t)) return false;
-  int32_t days = daysFromEpoch(t.year, t.month, t.day);
-  /* RTC 里是本地时间，减掉时区偏移还原成 UTC 秒 */
-  int64_t local = (int64_t)days * 86400
-                + (int64_t)t.hour * 3600
-                + (int64_t)t.minute * 60
-                + (int64_t)t.second;
-  int64_t utc = local - (int64_t)gTzHour * 3600;
-  if (utc < 0) utc = 0;
-  *ts = (uint32_t)utc;
-  return true;
-}
-
-static bool dsReadTimeFwd(RtcTime &t) { return dsReadTime(t); }
-
-static bool dsWriteTimeRaw(const RtcTime &t) {
-  uint8_t b[7];
-  b[0] = dec2bcd(t.second);
-  b[1] = dec2bcd(t.minute);
-  b[2] = dec2bcd(t.hour);
-  b[3] = weekdayIso(t.year, t.month, t.day);
-  b[4] = dec2bcd(t.day);
-  b[5] = dec2bcd(t.month);
-  b[6] = dec2bcd(t.year % 100);
-  if (!dsWriteRaw(0x00, b, 7)) return false;
-  uint8_t st = 0;
-  dsWriteRaw(0x0F, &st, 1);
-  return true;
-}
-
-/* ==================== 唤醒锁 ====================
- * 计时类任务运行时持锁，表示"现在不能进深度休眠"。
- * 当前固件没有 MCU 休眠，锁有三个用处：
- *   1. 将来接 light sleep 时作为进入条件（只在 !wakeLockHeld() 时睡）
- *   2. info 里可见，便于排查"为什么没睡"
- *   3. 与息屏解耦：锁只管 MCU，不管屏幕；屏幕该黑还是黑
- */
-#define WL_STOPWATCH  0x01u
-#define WL_TIMER      0x02u
-
-static void wakeLockAcquire(uint32_t bit, const char *why) {
-  if (gWakeLocks & bit) return;
-  gWakeLocks |= bit;
-  logf("[锁] +%s -> 0x%02X\r\n", why, (unsigned)gWakeLocks);
-}
-static void wakeLockRelease(uint32_t bit, const char *why) {
-  if (!(gWakeLocks & bit)) return;
-  gWakeLocks &= ~bit;
-  logf("[锁] -%s -> 0x%02X\r\n", why, (unsigned)gWakeLocks);
-}
-static bool wakeLockHeld() { return gWakeLocks != 0; }
-
-/* ==================== 按键事件 ==================== */
-struct KeyEvt { bool shortPress; bool longPress; uint16_t repeat; };
-static KeyEvt  gEvt[KEY_N];
-static bool    gKeyPrev[KEY_N];
-static bool    gKeyStable[KEY_N];
-static uint32_t gKeyT[KEY_N], gKeyDownAt[KEY_N], gKeyRepeatAt[KEY_N];
-static bool    gKeyLongFired[KEY_N];
-
-static void keysInit() {
-  for (int i = 0; i < KEY_N; i++) {
-    pinMode(KEY_PIN[i], INPUT_PULLUP);
-    gKeyPrev[i] = gKeyStable[i] = (digitalRead(KEY_PIN[i]) == LOW);
-    gKeyT[i] = millis();
-    gKeyLongFired[i] = false;
-  }
-}
-static void clearEvents() {
-  for (int i = 0; i < KEY_N; i++) { gEvt[i].shortPress = false; gEvt[i].longPress = false; gEvt[i].repeat = 0; }
-}
-static void keysPoll() {
-  uint32_t now = millis();
-  for (int i = 0; i < KEY_N; i++) {
-    bool raw = (digitalRead(KEY_PIN[i]) == LOW);
-    if (raw != gKeyPrev[i]) { gKeyPrev[i] = raw; gKeyT[i] = now; continue; }
-    if (now - gKeyT[i] < DEBOUNCE_MS) continue;
-    if (raw != gKeyStable[i]) {
-      gKeyStable[i] = raw;
-      if (raw) { gKeyDownAt[i] = now; gKeyLongFired[i] = false; }
-      else     { if (!gKeyLongFired[i]) gEvt[i].shortPress = true; gKeyLongFired[i] = false; }
-    }
-    if (gKeyStable[i]) {
-      if (!gKeyLongFired[i] && now - gKeyDownAt[i] >= LONG_MS) {
-        gKeyLongFired[i] = true; gEvt[i].longPress = true; gKeyRepeatAt[i] = now;
-      } else if (gKeyLongFired[i] && now - gKeyRepeatAt[i] >= REPEAT_MS) {
-        gKeyRepeatAt[i] = now; gEvt[i].repeat++;
-      }
-    }
-  }
-}
-
-/* ==================== 计时器（后台常驻） ==================== */
-static uint32_t gSwAccum = 0, gSwStart = 0;
-static bool     gSwRun = false;
-static uint32_t gTdTotal = 0, gTdStart = 0;
-static bool     gTdRun = false;
-
-static uint32_t swElapsed() { return gSwAccum + (gSwRun ? (millis() - gSwStart) : 0); }
-static uint32_t tdRemain() {
-  if (!gTdRun) return gTdTotal;
-  uint32_t used = millis() - gTdStart;
-  return (used >= gTdTotal) ? 0 : (gTdTotal - used);
-}
 static void swToggle() {
   if (gSwRun) { gSwAccum += millis() - gSwStart; gSwRun = false; wakeLockRelease(WL_STOPWATCH, "正计时"); }
   else        { gSwStart = millis(); gSwRun = true;  wakeLockAcquire(WL_STOPWATCH, "正计时"); }
@@ -831,7 +582,7 @@ static void tdStopClear() { gTdRun = false; gTdTotal = 0; wakeLockRelease(WL_TIM
 /* ==================== 界面状态 ==================== */
 enum AppId {
   APP_HOME = 0, APP_PRECISE, APP_STOPWATCH, APP_TIMER, APP_SCHEDULE,  /* 菜单可见 */
-  APP_READER, APP_BTCONF, APP_SELFTEST, APP_WIFICONF,                /* 隐藏，靠 ID 进 */
+  APP_READER, APP_BTCONF, APP_WIFICONF,                              /* 隐藏，靠 ID 进 */
   APP_COUNT
 };
 #define MENU_COUNT 5          /* 菜单只列前 5 项 */
@@ -845,7 +596,7 @@ enum Screen { SCR_APP, SCR_MENU, SCR_ID };
 
 static const char *APP_NAME[APP_COUNT] = {
   "主页", "精确时钟", "正计时", "倒计时", "课表",
-  "阅读器", "蓝牙配置", "自检", "网页配置"
+  "阅读器", "蓝牙配置", "网页配置"
 };
 
 static int      gApp = APP_HOME;
@@ -915,7 +666,7 @@ static bool keyLockPoll() {
   if (gKeyUnlockAt == 0) { gKeyUnlockAt = millis() + 200; return true; }
   if ((int32_t)(millis() - gKeyUnlockAt) < 0) return true;
   gKeyLocked = false;
-  logf("[按键] 解锁\r\n");
+  logf("[key] unlock\n");
   return false;
 }
 
@@ -933,14 +684,14 @@ static void screenOff() {
    * 它们本来就能从菜单进，退出反而丢上下文。 */
   if (appHidden(gApp)) {
     goHome();
-    logf("[屏] 隐藏应用随息屏退出\r\n");
+    logf("[scr] hidden quit\n");
   }
 
   /* 0xAE 直接把像素全关，不需要再往 GDDRAM 写 1024 字节空白；
    * 唤醒时 screenWake() 会置 gPrevValid=false，整屏重画一遍。 */
   clearBuf();
   oledCmd(0xAE);
-  logf("[屏] 息屏\r\n");
+  logf("[scr] off\n");
 }
 static void screenWake() {
   if (!gScreenOff) return;
@@ -950,7 +701,7 @@ static void screenWake() {
   gPrevValid = false;      /* 息屏时屏幕被清空过，唤醒必须整屏重画 */
   keyLock();               /* 唤醒用的长按不能漏进应用 */
   gLastActivity = millis();
-  logf("[屏] 唤醒\r\n");
+  logf("[scr] on\n");
 }
 
 static void wakeUp(WakeSource src) {
@@ -958,7 +709,7 @@ static void wakeUp(WakeSource src) {
     screenWake();
     gLastActivity = millis();
     mqHold();                       /* 亮屏后先让滚动条停 1.5 秒 */
-    logf("[唤醒] 来源 %s\r\n", WAKE_NAME[src]);
+    logf("[wake] %s\n", WAKE_NAME[src]);
   }
 }
 
@@ -1272,7 +1023,6 @@ static int idToAppRaw(const char *bits, int len) {
     case 3: return APP_TIMER;
     case 4: return APP_READER;
     case 5: return APP_BTCONF;
-    case 6: return APP_SELFTEST;      /* 110 */
     case 7: return APP_SCHEDULE;
     case 8: return APP_WIFICONF;      /* 1000 */
     default: return -1;
@@ -1314,108 +1064,6 @@ static void drawWifiConf() {
   drawCenterScaled(32, b, 1);
   snprintf(b, sizeof(b), "%s %d台", webcfgIp(), webcfgClients());
   drawCenter(52, b);
-}
-
-/* ---------------- 自检（隐藏应用，编号 110） ----------------
- * 五页：设备 / 屏幕 / 时钟 / 字库 / 符号。0、1 翻页，* 回主页。
- * 字库那页会把 FNT2 版本、tier 分布、tierB 解压次数与缺字数都摆出来，
- * 遇到"某个字不显示"先看这里：缺字=没收录，失败=解压坏了，都没涨=显示问题。 */
-static int gSelfPage = 0;
-#define SELF_PAGES 5
-
-static uint8_t selfRtcStatus() {          /* 0x0F 的 OSF 位：1 表示掉过电 */
-  uint8_t st = 0xFF;
-  return dsReadRaw(0x0F, &st, 1) ? st : 0xFF;
-}
-
-static void selfDevice() {
-  char b[40];
-  snprintf(b, sizeof(b), "%s %uMHz", ESP.getChipModel(), (unsigned)ESP.getCpuFreqMHz());
-  drawText(0, ROW1, b);
-  snprintf(b, sizeof(b), "固件 %uKB 堆 %uKB",
-           (unsigned)(ESP.getSketchSize() / 1024), (unsigned)(ESP.getFreeHeap() / 1024));
-  drawText(0, ROW2, b);
-  snprintf(b, sizeof(b), "I2C错 %u 亮 %d%%", (unsigned)gI2cErr, gBright);
-  drawText(0, ROW3, b);
-}
-
-static void selfScreen() {
-  /* 标题下面画 2x2 棋盘：有断线/坏列一眼能看出来 */
-  for (int y = ROW1; y < ROW3; y++)
-    for (int x = 0; x < SCREEN_W; x++)
-      if (((x >> 2) ^ (y >> 2)) & 1) setPixel(x, y, true);
-  drawRect(0, ROW1, SCREEN_W - 1, ROW3 - 1);
-  drawText(0, ROW3, "棋盘 2x2 看断线");
-}
-
-static void selfClock() {
-  char b[40];
-  if (gNowOk) {
-    snprintf(b, sizeof(b), "%04u-%02u-%02u 周%s", gNow.year, gNow.month, gNow.day,
-             WEEK_CN[weekdayFromDate(gNow.year, gNow.month, gNow.day)]);
-    drawText(0, ROW1, b);
-    snprintf(b, sizeof(b), "%02u:%02u:%02u", gNow.hour, gNow.minute, gNow.second);
-    drawText(0, ROW2, b);
-  } else {
-    drawText(0, ROW1, "RTC 读取失败");
-    drawText(0, ROW2, "--:--:--");
-  }
-  uint8_t st = selfRtcStatus();
-  snprintf(b, sizeof(b), "RTC %s OSF=%d", st == 0xFF ? "??" : "OK", (st & 0x80) ? 1 : 0);
-  drawText(0, ROW3, b);
-}
-
-static void selfFont() {
-  char b[40];
-  if (!gFontOk) {
-    drawText(0, ROW1, "字库未加载");
-    drawText(0, ROW2, "刷整包换 font");
-    return;
-  }
-  snprintf(b, sizeof(b), "FNT2 v%u %s", (unsigned)gFontHdr->ver,
-           gFontLegacy ? "旧版!" : "全CJK");
-  drawText(0, ROW1, b);
-  snprintf(b, sizeof(b), "A%u B%u %u块",
-           (unsigned)gFontHdr->tier_a_count, (unsigned)gFontHdr->tier_b_count,
-           (unsigned)gFontHdr->block_count);
-  drawText(0, ROW2, b);
-  snprintf(b, sizeof(b), "解码%u 失败%u 缺%u",
-           (unsigned)gFontBlkLoads, (unsigned)gFontBlkFail, (unsigned)gFontMiss);
-  drawText(0, ROW3, b);
-}
-
-static const char *SELF_SYMBOLS[] = {
-  "—", "…", "“", "”", "‘", "’", "、", "。",
-  "，", "！", "？", "：", "；", "（", "）", "《",
-  "》", "【", "】", "※", "•", "‰", "±", "×",
-};
-
-static void selfSymbols() {
-  int n = (int)(sizeof(SELF_SYMBOLS) / sizeof(SELF_SYMBOLS[0]));
-  int per = 8;
-  for (int r = 0; r < 3; r++) {
-    for (int c = 0; c < per; c++) {
-      int i = r * per + c;
-      if (i >= n) break;
-      drawText(4 + c * 15, ROW1 + r * 16, SELF_SYMBOLS[i]);
-    }
-  }
-}
-
-static void drawSelfTest() {
-  char title[20];
-  if (gSelfPage < 0) gSelfPage = 0;
-  if (gSelfPage >= SELF_PAGES) gSelfPage = SELF_PAGES - 1;
-  snprintf(title, sizeof(title), "自检 %d/%d", gSelfPage + 1, SELF_PAGES);
-  drawTitleBar(title);
-
-  switch (gSelfPage) {
-    case 0: selfDevice();  break;
-    case 1: selfScreen();  break;
-    case 2: selfClock();   break;
-    case 3: selfFont();    break;
-    default: selfSymbols(); break;
-  }
 }
 
 /* 蓝牙配置页：启动中显示加载动画，就绪后显示 PIN 与状态 */
@@ -1614,10 +1262,9 @@ static void enterApp(int id) {
   gApp = id;
   gScr = SCR_APP;
   gLastActivity = millis();
-  logf("[界面] -> %s\r\n", APP_NAME[id]);
+  logf("[app] %s\n", APP_NAME[id]);
   if (id == APP_BTCONF) btBegin();          /* 进页面异步启动蓝牙 */
   if (id == APP_READER) { gRdView = 0; gRdSel = 0; rdScan(); }  /* 先进书目 */
-  if (id == APP_SELFTEST) gSelfPage = 0;
   if (id == APP_WIFICONF) { btEnd(); webcfgBegin(); }     /* 射频只有一套，先关蓝牙 */
   if (id == APP_SCHEDULE) {                 /* 进课表就落在当前这节上 */
     gSchDay = 0;
@@ -1667,7 +1314,7 @@ static void handleKeys() {
     gScr = SCR_ID;
     gIdLen = 0;
     gIdHidden = false;
-    logf("[界面] ID 输入\r\n");
+    logf("[id] input\n");
     return;
   }
 
@@ -1690,20 +1337,20 @@ static void handleKeys() {
         !memcmp(gIdBuf, HID_PREFIX, HID_PREFIX_LEN)) {
       /* 前缀刚好输满，转入隐藏模式：后面再输的位一个字都不画 */
       gIdHidden = true;
-      logf("[界面] 隐藏 ID 模式\r\n");
+      logf("[id] hidden\n");
     }
 
     if (hashS) {
       if (gIdHidden) {
         if (gIdLen <= HID_PREFIX_LEN) { toast(ID_ERR_TEXT, 1500); return; }
         int id = idToHiddenApp(gIdBuf + HID_PREFIX_LEN, gIdLen - HID_PREFIX_LEN);
-        logf("[界面] 隐藏 ID -> %s\r\n", id >= 0 ? APP_NAME[id] : "无效");
+        logf("[id] hid->%s\n", id >= 0 ? APP_NAME[id] : "无效");
         if (id >= 0) enterApp(id);
         else { gIdHidden = false; goHome(); toast(ID_ERR_TEXT, 1500); }
         return;
       }
       int id = idToApp(gIdBuf, gIdLen);
-      logf("[界面] ID=%s (%d 位) -> %s\r\n", gIdLen ? gIdBuf : "(空)", gIdLen,
+      logf("[id] %s(%d)->%s\n", gIdLen ? gIdBuf : "(空)", gIdLen,
            id >= 0 ? APP_NAME[id] : "无效");
       if (id >= 0) enterApp(id);
       else { goHome(); toast(ID_ERR_TEXT, 1500); }
@@ -1791,13 +1438,6 @@ static void handleKeys() {
       }
       break;
 
-    case APP_SELFTEST:
-      /* 0/1 翻页，* 回主页（长按 * 是全局回主页） */
-      if (zeroS || zeroR) { gSelfPage = (gSelfPage + SELF_PAGES - 1) % SELF_PAGES; }
-      if (oneS  || oneR)  { gSelfPage = (gSelfPage + 1) % SELF_PAGES; }
-      if (starS) goHome();
-      break;
-
     case APP_WIFICONF:
       /* 短按 *：换一组 SSID/密码并重启热点 */
       if (starS) { webcfgEnd(); webcfgBegin(); }
@@ -1824,40 +1464,24 @@ static void printPartitions() {
 }
 
 static void printInfo() {
-  logf("\r\n========== 运行信息 ==========\r\n");
-  logf("芯片    : %s rev%d %u MHz\r\n", ESP.getChipModel(), ESP.getChipRevision(), (unsigned)ESP.getCpuFreqMHz());
-  logf("固件    : %u KB / 1024 KB（app0）\r\n", (unsigned)(ESP.getSketchSize() / 1024));
-  logf("屏幕    : SSD1306 0x%02X %dx%d  I2C错误 %u\r\n", gOledAddr, SCREEN_W, SCREEN_H, (unsigned)gI2cErr);
+  logf("info %s %uMHz fw%uKB heap%u\n", ESP.getChipModel(),
+       (unsigned)ESP.getCpuFreqMHz(), (unsigned)(ESP.getSketchSize() / 1024),
+       (unsigned)(ESP.getFreeHeap() / 1024));
+  logf("oled %s 0x%02X br%d i2cerr%u\n", gOledOk ? "ok" : "fail", gOledAddr,
+       gBrIdx + 1, (unsigned)gI2cErr);
   if (gNowOk)
-    logf("时钟    : %04u-%02u-%02u %02u:%02u:%02u 周%s\r\n", gNow.year, gNow.month, gNow.day,
+    logf("rtc %04u-%02u-%02u %02u:%02u:%02u w%d\n", gNow.year, gNow.month, gNow.day,
          gNow.hour, gNow.minute, gNow.second,
-         WEEK_CN[weekdayFromDate(gNow.year, gNow.month, gNow.day)]);
+         weekdayIso(gNow.year, gNow.month, gNow.day));
   else
-    logf("时钟    : 读取失败\r\n");
-  logf("界面    : %s / %s / 屏%s\r\n", APP_NAME[gApp],
-       gScr == SCR_MENU ? "菜单" : gScr == SCR_ID ? "ID输入" : "应用",
-       gScreenOff ? "灭" : "亮");
-  logf("上次应用: %s\r\n", gLastApp >= 0 ? APP_NAME[gLastApp] : "无");
-  logf("正计时  : %u ms %s\r\n", (unsigned)swElapsed(), gSwRun ? "运行" : "停");
-  logf("倒计时  : 总 %u ms 剩 %u ms %s\r\n", (unsigned)gTdTotal, (unsigned)tdRemain(), gTdRun ? "运行" : "停");
-  logf("存储    : %s\r\n", gFsOk ? "已挂载" : "未挂载");
-  logf("唤醒锁  : 0x%02X (%s%s)\r\n", (unsigned)gWakeLocks,
-       (gWakeLocks & WL_STOPWATCH) ? "正计时 " : "",
-       (gWakeLocks & WL_TIMER) ? "倒计时" : "");
-  logf("字库    : %s\r\n", gFontOk ? "已 mmap" : "未加载");
-  logf("WiFi    : %s%s\r\n", wifiApOn() ? "AP " : "关",
-       wifiApOn() ? wifiApIp() : "");
-  if (webcfgOn())
-    logf("网页配置: http://%s  密码 %s  客户端 %d\r\n",
-         webcfgIp(), webcfgPass(), webcfgClients());
-  if (gFontOk)
-    logf("字库读取: tierB 解压 %u 次，失败 %u，缺字 %u\r\n",
-         (unsigned)gFontBlkLoads, (unsigned)gFontBlkFail, (unsigned)gFontMiss);
-  logf("课表    : %d 条，本周%s\r\n", ttCount(), ttIsOddWeek() ? "单周" : "双周");
-  logf("循环    : 最坏 %u ms\r\n", (unsigned)gLoopMaxMs);
-  logf("自由堆  : %u B\r\n", (unsigned)ESP.getFreeHeap());
-  printPartitions();
-  logf("==============================\r\n\r\n");
+    logf("rtc fail\n");
+  logf("app %s scr%d %s\n", APP_NAME[gApp], gScr, gScreenOff ? "off" : "on");
+  logf("fs %s %u/%uKB\n", gFsOk ? "ok" : "fail",
+       (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024),
+       (unsigned)(LittleFS.totalBytes() / 1024));
+  logf("font %s %u glyph\n", gFontOk ? "ok" : "fail", (unsigned)WQY14_COUNT);
+  logf("tt %d %s\n", ttCount(), ttIsOddWeek() ? "odd" : "even");
+  logf("wifi %s bt %s\n", wifiApOn() ? "ap" : "-", btIsConnected() ? "conn" : "-");
 }
 
 /* 解析 "YYYY-MM-DD HH:MM:SS"。手写而不用 sscanf：
@@ -1903,19 +1527,8 @@ static void handleCmd(char *cmd) {
 
   if (!strcasecmp(cmd, "info")) printInfo();
   else if (!strcasecmp(cmd, "help") || !strcmp(cmd, "?")) {
-    logf("\r\n========== 串口命令 ==========\r\n");
-    logf("基础\r\n");
-    logf("  help | ?                         本帮助\r\n");
-    logf("  info                             芯片/屏幕/字库/课表/内存/分区\r\n");
-    logf("  light on|off                     强制亮屏 / 息屏\r\n");
-    logf("  contrast 0x7F                    对比度 0-255\r\n");
-    logf("  settime YYYY-MM-DD HH:MM:SS      写 DS3231（本地时间）\r\n");
-    logf("  verbose on|off                   心跳日志（排查卡顿用）\r\n");
-    logf("  loglevel 0..5                    核心库日志级别（编译默认 0=关）\r\n");
-    logf("  ls                               列 LittleFS 文件\r\n");
-    logf("  wifitest [on|off] [ssid] [pass]  起 8.5dBm 的测试 AP（诊断射频）\r\n");
-    logf("  wifiscan                         扫周边热点（会先关掉 AP）\r\n");
-    logf("==============================\r\n\r\n");
+    logf("help: info|light on/off|contrast 1-5|settime Y-M-D H:M:S|"
+         "verbose|wifi|ls\n");
   }
   else if (!strcasecmp(cmd, "light") && args) {
     if (!strcasecmp(args, "on")) screenWake(); else screenOff();
@@ -1924,56 +1537,37 @@ static void handleCmd(char *cmd) {
     int y, mo, d, hh, mi, ss;
     if (parseDateTime(args, &y, &mo, &d, &hh, &mi, &ss)) {
       RtcTime t; t.year = y; t.month = mo; t.day = d; t.hour = hh; t.minute = mi; t.second = ss;
-      logf("[命令] %s\r\n", dsWriteTimeRaw(t) ? "写入成功" : "写入失败");
+      logf("[cmd] %s\n", dsWriteTimeRaw(t) ? "写入成功" : "写入失败");
       rtcTick();
-    } else logf("[命令] 格式: settime YYYY-MM-DD HH:MM:SS\r\n");
+    } else logf("[cmd] settime Y-M-D H:M:S\n");
   }
   else if (!strcasecmp(cmd, "contrast") && args) {
     int v = (int)strtol(args, NULL, 0);
-    if (v < 0) v = 0;
-    if (v > 255) v = 255;
-    gBright = regToBright(v);
-    contrastApply();
-    if (v >= BR_REG_SAVE_MIN) contrastSave();
-    logf("[命令] 对比度设为 0x%02X\r\n", (unsigned)v);
+    if (v >= 1 && v <= BR_N) {
+      gBrIdx = v - 1;
+      contrastApply();
+      contrastSave();
+    }
+    logf("[cmd] br=%d %02X\n", gBrIdx + 1, brReg());
   }
+
   else if (!strcasecmp(cmd, "loglevel") && args) {
     int lv = atoi(args);
     logSetLevel(lv);
-    logf("[命令] 日志级别 %d（0关 1错 2警告 3信息 4调试 5详细）\r\n", gLogLevel);
+    logf("[cmd] log %d\n", gLogLevel);
   }
   else if (!strcasecmp(cmd, "verbose") && args) {
     gVerbose = !strcasecmp(args, "on");
-    logf("[命令] 心跳 %s\r\n", gVerbose ? "开" : "关");
-  }
-  else if (!strcasecmp(cmd, "wifitest")) {
-    if (args && !strcasecmp(args, "off")) {
-      wifiApStop();
-    } else {
-      char ssid[33] = "OLED-TEST";
-      char pass[64] = "";
-      if (args && *args) {
-        char *sp2 = strchr(args, ' ');
-        if (sp2) { *sp2 = 0; snprintf(pass, sizeof(pass), "%s", sp2 + 1); }
-        snprintf(ssid, sizeof(ssid), "%s", args);
-      }
-      if (!wifiApStart(ssid, pass, 6))
-        logf("[WiFi] 起不来，看上面日志\r\n");
-    }
-  }
-  else if (!strcasecmp(cmd, "wifiscan")) {
-    static char buf[1024];
-    int n = wifiScan(buf, sizeof(buf));
-    logf("[WiFi] 扫描到 %d 个：\r\n%s", n, buf);
+    logf("[cmd] verbose %s\n", gVerbose ? "开" : "关");
   }
   else if (!strcasecmp(cmd, "ls")) {
-    if (!gFsOk) { logf("[命令] 未挂载\r\n"); return; }
+    if (!gFsOk) { logf("[cmd] fs not mounted\n"); return; }
     File root = LittleFS.open("/");
     File f = root.openNextFile();
-    if (!f) logf("[命令] 空\r\n");
+    if (!f) logf("[cmd] empty\n");
     while (f) { logf("  %-20s %6u B\r\n", f.path(), (unsigned)f.size()); f = root.openNextFile(); }
   }
-  else if (*cmd) logf("[命令] 未知: %s\r\n", cmd);
+  else if (*cmd) logf("[cmd] unknown %s\n", cmd);
 }
 
 /* 命令行最长 191 字节：settime 带时间戳、长文件名的 ls 都在这条缓冲里拼 */
@@ -2000,18 +1594,8 @@ void setup() {
   while (!Serial && millis() - tUsb < 1200) delay(10);
   delay(200);
 
-  logf("\r\n===== 桌面时钟终端 =====\r\n");
-  logf("按键 K1=* K2=0 K3=1 K4=#\r\n");
-  logf("[调试] CORE_DEBUG_LEVEL=%d（0=关 5=最详细）\r\n", CORE_DEBUG_LEVEL);
-  /* Arduino 的 log_x 已由 CORE_DEBUG_LEVEL=5 打开；这里再把 IDF 组件的运行时
-   * 过滤阈值放到最低。是否真有输出取决于 sdkconfig 的 LOG_MAXIMUM_LEVEL，
-   * 预编译库若在更高级别把它编掉了，这一行不会有额外输出，也无副作用。 */
-  /* 默认只留 WARN 及以上：核心库的 I2C 每帧十几条 VERBOSE 日志会把
-   * USB CDC 塞满，既慢又看不清自己的输出。需要细查时串口敲
-   * loglevel 5 当场放开，不用重新编译。 */
-  esp_log_level_set("*", logLevelEnum());
+  logf("oled-clock %s\n", __DATE__);
 
-  /* 板载 LED：先熄灭，再由 loop 闪 3 秒 */
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LED_OFF);
   gLedStopAt = millis() + 3000;
@@ -2020,45 +1604,44 @@ void setup() {
   keysInit();
   Wire.begin(OLED_SDA, OLED_SCL, 100000);
   Wire.setClock(gClock);
-
   Wire.beginTransmission(0x3D);
   if (Wire.endTransmission() == 0) gOledAddr = 0x3D;
 
   gOledOk = oledInit();
-  contrastLoad();          /* 先读回上次的亮度，再盖掉初始化里的默认值 */
+  contrastLoad();
   if (gOledOk) contrastApply();
-  logf("[屏幕] %s @0x%02X 亮度 %d%% (0x%02X)\r\n", gOledOk ? "OK" : "失败",
-       gOledAddr, gBright, brightToReg(gBright));
+  logf("[oled] %s 0x%02X br%d=%02X\n", gOledOk ? "ok" : "fail", gOledAddr,
+       gBrIdx + 1, brReg());
 
   fontMount();          /* 字库从 font 分区 mmap，失败的话屏幕会显示方块 */
 
   /* 时区必须在任何 RTC 读写之前载入，否则手机下发的时间会差几个小时 */
   gTzHour = btCfgGetTz();
-  logf("[配置] 时区 UTC%+d\r\n", gTzHour);
+  logf("[cfg] tz %+d\n", gTzHour);
 
   uint8_t st = 0xFF;
   gRtcOk = dsReadRaw(0x0F, &st, 1);
   if (gRtcOk) {
-    logf("[时钟] DS3231 在线 0x%02X\r\n", st);
+    logf("[rtc] ok 0x%02X\n", st);
     if (st & 0x80) {
       RtcTime t = {0};
       int y = 0, mo = 1, d = 1, hh = 0, mi = 0, ss = 0;
       if (parseBuildDate(&y, &mo, &d, &hh, &mi, &ss)) {
         t.year = y; t.month = mo; t.day = d; t.hour = hh; t.minute = mi; t.second = ss;
         dsWriteTimeRaw(t);
-        logf("[时钟] OSF 置位，已用编译时间初始化\r\n");
+        logf("[rtc] osf, from build\n");
       }
     }
   } else {
-    logf("[时钟] DS3231 无应答\r\n");
+    logf("[rtc] no ack\n");
   }
   rtcTick();
 
   gFsOk = LittleFS.begin(true, "/littlefs", 10, "spiffs");
-  logf("[存储] %s %u KB\r\n", gFsOk ? "OK" : "失败", gFsOk ? (unsigned)(LittleFS.totalBytes() / 1024) : 0u);
+  logf("[fs] %s %uKB\n", gFsOk ? "OK" : "失败", gFsOk ? (unsigned)(LittleFS.totalBytes() / 1024) : 0u);
   if (gFsOk) {
     ttBegin();
-    logf("[课表] %d 条，本周%s\r\n", ttCount(), ttIsOddWeek() ? "单周" : "双周");
+    logf("[tt] %d %s\n", ttCount(), ttIsOddWeek() ? "单周" : "双周");
     rdInit();
   }
 
@@ -2066,7 +1649,7 @@ void setup() {
   gScr = SCR_APP;
   gLastApp = -1;
   gLastActivity = millis();
-  logf("[就绪] info 查看详情\r\n\r\n");
+  logf("[ready]\n");
 }
 
 void loop() {
@@ -2090,15 +1673,13 @@ void loop() {
     if ((int32_t)(now - gLedStopAt) >= 0) {
       digitalWrite(LED_PIN, LED_OFF);
       gLedStopAt = 0;
-      logf("[LED] 启动指示结束，熄灭\r\n");
+      logf("[led] off\n");
     } else if ((int32_t)(now - gLedToggleAt) >= 0) {
       gLedToggleAt = now + 250;
       gLedPhase = !gLedPhase;
       digitalWrite(LED_PIN, gLedPhase ? LED_ON : LED_OFF);
     }
   }
-
-  if (gContrastDirty && (int32_t)(now - gContrastSaveAt) >= 0) contrastSave();
 
   /* RTC 只在亮屏时读（1 秒一次，只为让秒数变）；息屏期间一次都不读——
    * 屏幕黑着没人看时间，而计时/课表都以 gNow 为锚点、用 millis 偏移推进，
@@ -2113,7 +1694,7 @@ void loop() {
     wakeLockRelease(WL_TIMER, "倒计时");
     flashStart();
     wakeUp(WAKE_TIMER_DONE);
-    logf("[计时] 倒计时归零，闪屏提示\r\n");
+    logf("[timer] done\n");
   }
 
   /* 大书目录分帧补扫：每轮最多 6ms，扫完自动停 */
@@ -2170,7 +1751,6 @@ void loop() {
           case APP_SCHEDULE:  drawSchedule(); break;
           case APP_READER:    drawReader(); break;
           case APP_BTCONF:    drawBtConf(); break;
-          case APP_SELFTEST:  drawSelfTest(); break;
           case APP_WIFICONF:  drawWifiConf(); break;
         }
       }
@@ -2184,7 +1764,7 @@ void loop() {
       gAnimTick++;
 
       if (gVerbose)
-        logf("[t] %s 屏%s err %u loop %ums\r\n", APP_NAME[gApp], gScreenOff ? "灭" : "亮",
+        logf("[t] %s %s e%u %ums\n", APP_NAME[gApp], gScreenOff ? "灭" : "亮",
              (unsigned)gI2cErr, (unsigned)gLoopMaxMs);
     }
   }

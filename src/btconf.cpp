@@ -204,10 +204,10 @@ static void handleJson(const char *in, size_t len) {
     resp["ok"] = false;
     resp["msg"] = "PIN 错误";
     reply(resp);
-    appLog("[BT] PIN 错误 %u/%u\r\n", (unsigned)gPinErr, (unsigned)MAX_PIN_ERR);
+    appLog("[bt] pin%u/%u\n", (unsigned)gPinErr, (unsigned)MAX_PIN_ERR);
     if (gPinErr >= MAX_PIN_ERR && gServer) {
       /* 错满次数直接踢掉连接，逼客户端重新配对 */
-      appLog("[BT] PIN 错误过多，断开全部连接\r\n");
+      appLog("[bt] pin fail, drop\n");
       NimBLEDevice::deinit(true);
       gServer = nullptr;
       bulkClose();
@@ -626,13 +626,13 @@ class ServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &info) override {
     gState = BT_CONNECTED;
     gPinErr = 0;
-    appLog("[BT] 已连接 %s\r\n", info.getAddress().toString().c_str());
+    appLog("[bt] conn %s\n", info.getAddress().toString().c_str());
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &info, int reason) override {
     if (gState == BT_STOPPED) return;
     gState = BT_ADVERTISING;
     NimBLEDevice::startAdvertising();
-    appLog("[BT] 已断开 reason=%d\r\n", reason);
+    appLog("[bt] disc %d\n", reason);
   }
 };
 
@@ -652,7 +652,7 @@ class DatCb : public NimBLECharacteristicCallbacks {
     size_t n = v.length();
     if (!n) return;
     const uint8_t *d = (const uint8_t *)v.data();
-    if (gUpFile.write(d, n) != n) { appLog("[BT] 写盘失败，空间不足？\r\n"); return; }
+    if (gUpFile.write(d, n) != n) { appLog("[bt] write fail\n"); return; }
     gUpLen += (uint32_t)n;
     gUpHash = fnv1a(gUpHash, d, n);
     /* 满一段就回一次；最后一段通常不足 gBulkChunk，靠 gUpExpect 补齐，
@@ -667,11 +667,11 @@ class DatCb : public NimBLECharacteristicCallbacks {
 
 /* ==================== 启动任务 ==================== */
 static void btStartTask(void *arg) {
-  appLog("[BT] 任务开始，PIN=%s\r\n", gPin);
+  appLog("[bt] start pin%s\n", gPin);
 
-  appLog("[BT] init 开始\r\n");
+  appLog("[bt] init\n");
   NimBLEDevice::init(BT_DEV_NAME);
-  appLog("[BT] init 完成\r\n");
+  appLog("[bt] init ok\n");
   NimBLEDevice::setMTU(517);
   /* 不要求连接加密/绑定：手机连上即可直接读写，不弹系统配对框。
    * 安全性由应用层 JSON 里的 pin 字段承担（6 位随机，错 3 次断开服务）。
@@ -683,7 +683,7 @@ static void btStartTask(void *arg) {
   gServer = NimBLEDevice::createServer();
   gServer->setCallbacks(new ServerCb());
 
-  appLog("[BT] server 已建\r\n");
+  appLog("[bt] srv\n");
   NimBLEService *svc = gServer->createService(BT_SVC_UUID);
   gChr = svc->createCharacteristic(BT_CHR_UUID,
              NIMBLE_PROPERTY::WRITE |
@@ -698,7 +698,7 @@ static void btStartTask(void *arg) {
   gDat->setCallbacks(new DatCb());
   svc->start();
 
-  appLog("[BT] service 已启动\r\n");
+  appLog("[bt] svc\n");
 
   /* 广播包只有 31 字节，128 位 UUID 占 18，名字 12，合计 33 —— 溢出。
    * 拆开：广播包放名字（15 字节），扫描响应放 UUID（18 字节），互不挤压。
@@ -719,7 +719,7 @@ static void btStartTask(void *arg) {
   adv->setMinInterval(32);      /* 20ms，扫描更容易命中 */
   adv->setMaxInterval(48);      /* 30ms */
   bool started = adv->start();
-  appLog("[BT] 广播 start=%d 名称=%s\r\n", started ? 1 : 0, BT_DEV_NAME);
+  appLog("[bt] adv %d %s\n", started ? 1 : 0, BT_DEV_NAME);
 
   gState = BT_ADVERTISING;
   gTask = nullptr;
@@ -734,11 +734,11 @@ void btBegin() {
   /* 100000-999999，保证首位非 0，手机配对框不会因为前导零判为不足 6 位 */
   snprintf(gPin, sizeof(gPin), "%06u", (unsigned)(100000u + (esp_random() % 900000u)));
   gState = BT_STARTING;
-  appLog("[BT] 启动请求，PIN=%s\r\n", gPin);
+  appLog("[bt] begin pin%s\n", gPin);
   /* 栈给足：NimBLE init + GATT 建表会有较深的调用链 */
   if (xTaskCreate(btStartTask, "btconf", 10240, nullptr, 3, &gTask) != pdPASS) {
     gState = BT_STOPPED;
-    appLog("[BT] 任务创建失败，栈不足？\r\n");
+    appLog("[bt] task fail\n");
   }
 }
 
@@ -752,7 +752,7 @@ void btEnd() {
   gServer = nullptr;
   gChr = nullptr;
   gDat = nullptr;
-  appLog("[BT] 已停止\r\n");
+  appLog("[bt] stop\n");
 }
 
 void btPoll() {
@@ -775,7 +775,7 @@ const char *btPinText() { return gPin; }
 uint32_t btPinErrors() { return gPinErr; }
 
 void btClearBonds() {
-  appLog("[BT] 清除配对并重启服务\r\n");
+  appLog("[bt] clear bonds\n");
   btEnd();
   vTaskDelay(pdMS_TO_TICKS(50));
   btBegin();

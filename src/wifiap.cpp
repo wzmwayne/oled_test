@@ -27,7 +27,7 @@ bool wifiApStart(const char *ssid, const char *pass, int channel) {
   if (gOn) wifiApStop();
   if (channel < 1 || channel > 13) channel = 6;
 
-  appLog("[WiFi] 起 AP ssid=%s ch=%d ...\r\n", ssid, channel);
+  appLog("[wifi] ap %s ch%d\n", ssid, channel);
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
 
@@ -37,14 +37,14 @@ bool wifiApStart(const char *ssid, const char *pass, int channel) {
     /* 再直接确认一遍底层值（部分核心版本 setTxPower 返回 true 但没生效） */
     int8_t cur = -1;
     esp_err_t e = esp_wifi_get_max_tx_power(&cur);
-    appLog("[WiFi] setTxPower=%d 读回=%d(err=%d) 期望 34\r\n", ok ? 1 : 0, (int)cur, (int)e);
+    appLog("[wifi] tx=%d/%d e%d\n", ok ? 1 : 0, (int)cur, (int)e);
   }
 
   /* WPA2 要求口令 8~63 字符：短于 8 会被 esp_wifi 直接拒掉，
    * 这正是一开始"softAP 失败"的原因（那时生成的是 6 位数字）。 */
   size_t plen = pass ? strlen(pass) : 0;
   if (plen > 0 && plen < 8) {
-    appLog("[WiFi] 口令只有 %u 位，WPA2 至少要 8 位，改开开放网络\r\n", (unsigned)plen);
+    appLog("[wifi] pass%u<8 -> open\n", (unsigned)plen);
     pass = nullptr;
     plen = 0;
   }
@@ -53,9 +53,9 @@ bool wifiApStart(const char *ssid, const char *pass, int channel) {
   for (int attempt = 0; attempt < 3 && !up; attempt++) {
     if (attempt == 1) {                     /* 换信道再试 */
       channel = (channel == 6) ? 1 : 6;
-      appLog("[WiFi] 重试 ch=%d\r\n", channel);
+      appLog("[wifi] retry ch%d\n", channel);
     } else if (attempt == 2) {              /* 最后退回开放网络 */
-      appLog("[WiFi] 再失败就退回开放网络\r\n");
+      appLog("[wifi] retry open\n");
       pass = nullptr;
       plen = 0;
       channel = 6;
@@ -68,11 +68,11 @@ bool wifiApStart(const char *ssid, const char *pass, int channel) {
                                    WIFI_AUTH_WPA2_PSK, WIFI_CIPHER_TYPE_CCMP)
                      : WiFi.softAP(ssid, nullptr, channel, 0, 4, false,
                                    WIFI_AUTH_OPEN, WIFI_CIPHER_TYPE_NONE);
-    appLog("[WiFi] softAP 第 %d 次 = %d（%s, ch%d）\r\n",
+    appLog("[wifi] ap%d=%d %s ch%d\n",
            attempt + 1, up ? 1 : 0, plen >= 8 ? "WPA2" : "开放", channel);
   }
   if (!up) {
-    appLog("[WiFi] softAP 三次都失败，射频可能真的起不来\r\n");
+    appLog("[wifi] ap fail x3\n");
     WiFi.mode(WIFI_OFF);
     return false;
   }
@@ -81,7 +81,7 @@ bool wifiApStart(const char *ssid, const char *pass, int channel) {
   gClients = 0;
   gNextPoll = millis() + 1000;
   snprintf(gIp, sizeof(gIp), "%s", WiFi.softAPIP().toString().c_str());
-  appLog("[WiFi] AP 已起: %s  IP=%s  MAC=%s\r\n",
+  appLog("[wifi] up %s %s %s\n",
          ssid, WiFi.softAPIP().toString().c_str(),
          WiFi.softAPmacAddress().c_str());
   return true;
@@ -94,7 +94,7 @@ void wifiApStop() {
   gOn = false;
   gClients = -1;
   snprintf(gIp, sizeof(gIp), "-");
-  appLog("[WiFi] AP 已关闭\r\n");
+  appLog("[wifi] down\n");
 }
 
 void wifiApPoll() {
@@ -106,30 +106,6 @@ void wifiApPoll() {
   int n = (int)WiFi.softAPgetStationNum();
   if (n != gClients) {
     gClients = n;
-    appLog("[WiFi] 客户端数 %d\r\n", n);
+    appLog("[wifi] sta %d\n", n);
   }
-}
-
-int wifiScan(char *out, size_t n) {
-  if (gOn) wifiApStop();
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
-
-  int found = WiFi.scanNetworks(false, true);
-  size_t o = 0;
-  if (found <= 0) {
-    snprintf(out, n, "没扫到热点 (ret=%d)\r\n", found);
-    WiFi.scanDelete();
-    WiFi.mode(WIFI_OFF);
-    return 0;
-  }
-  for (int i = 0; i < found && o + 56 < n; i++) {
-    o += snprintf(out + o, n - o, "  %-18.18s %4d dBm ch%2d %s\r\n",
-                  WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (int)WiFi.channel(i),
-                  WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "开放" : "加密");
-  }
-  WiFi.scanDelete();
-  WiFi.mode(WIFI_OFF);
-  return found;
 }

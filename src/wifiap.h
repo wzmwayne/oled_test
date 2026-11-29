@@ -14,6 +14,3 @@ void wifiApPoll();                 /* 主循环里调，打印状态变化 */
 bool wifiApOn();
 const char *wifiApIp();
 int  wifiApClients();
-
-/* 扫描周边热点，结果写进 out（多行文本），返回数量 */
-int  wifiScan(char *out, size_t n);
