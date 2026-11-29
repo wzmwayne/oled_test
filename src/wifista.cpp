@@ -312,8 +312,10 @@ int wifiStaScanRssi(int i) { return (i >= 0 && i < gScanN) ? gScan[i].rssi : -12
 bool wifiStaScanOpen(int i) { return (i >= 0 && i < gScanN) ? (gScan[i].open != 0) : true; }
 
 /* ==================== SNTP ==================== */
-/* 发一次 SNTP 查询，2 秒内没回就再发一次；返回 UTC 秒，失败 0 */
-static uint32_t ntpQuery(const IPAddress &ip, uint32_t ms) {
+/* 发一次 SNTP 查询，2 秒内没回就再发一次。
+ * 返回 UTC 整秒（失败 0），并回填服务器时间戳的小数毫秒和往返时延。 */
+static uint32_t ntpQuery(const IPAddress &ip, uint32_t ms,
+                         uint32_t *fracMs, uint32_t *rttMs) {
   WiFiUDP udp;
   if (!udp.begin(2390)) { appLog("[ntp] udp begin fail\n"); return 0; }
 
@@ -340,6 +342,12 @@ static uint32_t ntpQuery(const IPAddress &ip, uint32_t ms) {
                      ((uint32_t)pkt[42] << 8)  |  (uint32_t)pkt[43];
         if (mode == 4 && s > 2208988800u && (s - 2208988800u) > 1700000000u) {
           secs = s - 2208988800u;      /* 1900->1970 */
+          if (fracMs) {
+            /* transmit timestamp 的小数部分是高 16 位的 1/65536 秒 */
+            uint32_t f = ((uint32_t)pkt[44] << 8) | (uint32_t)pkt[45];
+            *fracMs = (uint32_t)((uint64_t)f * 1000u / 65536u);
+          }
+          if (rttMs) *rttMs = millis() - t0;
           break;
         }
         appLog("[ntp] bad reply m%u s%u\n", (unsigned)mode, (unsigned)s);
@@ -415,7 +423,7 @@ bool wifiTimeSync() {
   if (gState != WS_OK) { appLog("[ntp] no link\n"); return false; }
   if (ESP.getFreeHeap() < 40000) { appLog("[ntp] low heap\n"); return false; }
 
-  uint32_t secs = 0;
+  uint32_t secs = 0, frac = 0, rtt = 0;
 
   /* 先按域名来；一台不行就换下一台 */
   static const char *SRV[2] = { "pool.ntp.org", "ntp.aliyun.com" };
@@ -425,7 +433,7 @@ bool wifiTimeSync() {
       appLog("[ntp] dns %s fail\n", SRV[s]);
       continue;
     }
-    secs = ntpQuery(ip, 4000);
+    secs = ntpQuery(ip, 4000, &frac, &rtt);
     if (!secs) appLog("[ntp] no reply %s %s\n", SRV[s], ip.toString().c_str());
   }
 
@@ -434,14 +442,21 @@ bool wifiTimeSync() {
     static const uint8_t RAW[2][4] = { { 203, 107, 6, 88 }, { 120, 25, 115, 20 } };
     for (int i = 0; i < 2 && !secs; i++) {
       IPAddress ip(RAW[i][0], RAW[i][1], RAW[i][2], RAW[i][3]);
-      secs = ntpQuery(ip, 4000);
+      secs = ntpQuery(ip, 4000, &frac, &rtt);
       if (!secs) appLog("[ntp] no reply %s\n", ip.toString().c_str());
     }
   }
 
   if (secs) {
-    bool ok = appRtcWriteUnix(secs);
-    appLog("[ntp] sntp %s ts%u\n", ok ? "ok" : "rtc fail", (unsigned)secs);
+    /* 对齐到整秒再写：NTP 只给整秒，如果正好在"秒中间"写 RTC，时钟就会
+     * 系统性偏慢最多 1 秒。这里换算出现在离服务器整秒还有多久，等过去再写
+     * secs+1，写入误差就只剩几毫秒。 */
+    uint32_t pos = (frac + rtt / 2) % 1000;      /* 当前处在这一秒的第几毫秒 */
+    uint32_t wait = (1000 - pos) % 1000;
+    if (wait > 0) delay(wait);
+    bool ok = appRtcWriteUnix(secs + 1);
+    appLog("[ntp] sntp %s ts%u +%ums rtt%ums\n", ok ? "ok" : "rtc fail",
+           (unsigned)(secs + 1), (unsigned)wait, (unsigned)rtt);
     if (ok) return true;
   }
 

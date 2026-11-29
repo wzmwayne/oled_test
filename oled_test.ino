@@ -623,6 +623,7 @@ static bool dsReadTime(RtcTime &t) {
 static bool dsWriteTimeRaw(const RtcTime &t);
 static bool dsReadTime(RtcTime &t);
 static bool dsReadTimeFwd(RtcTime &t);
+static void rtcTick();
 
 bool appRtcWriteUnix(uint32_t ts) {
   /* 入参是 UTC 秒；RTC 存本地时间，所以先加上时区偏移 */
@@ -637,6 +638,7 @@ bool appRtcWriteUnix(uint32_t ts) {
   rt.minute = (uint8_t)tmv.tm_min;
   rt.second = (uint8_t)tmv.tm_sec;
   bool ok = dsWriteTimeRaw(rt);
+  if (ok) rtcTick();          /* 写完立刻读回，屏幕不用等下一个 1 秒周期 */
   return ok;
 }
 
@@ -822,10 +824,23 @@ static void flashStop()   { gFlashUntil = 0; }
 static RtcTime  gNow;
 static bool     gNowOk = false;
 static uint32_t gNowMs = 0;
+/* 显示秒数的页面用 10Hz 读 RTC：1Hz 读的话，秒跳变最晚可以晚一整秒才显示，
+ * 看上去钟就"慢了一秒"。 */
+#define RTC_FAST_MS 100
+
 static void rtcTick() {
   RtcTime t;
-  if (dsReadTime(t)) { gNow = t; gNowOk = true; gNowMs = millis(); }
-  else gNowOk = false;
+  uint32_t now = millis();
+  if (dsReadTime(t)) {
+    /* 秒跳变发生在上一轮到现在之间，取中点当边界：
+     * 毫秒显示的偏差从 -100ms 变成 ±50ms。 */
+    bool bumped = gNowOk && t.second != gNow.second;
+    gNow = t;
+    gNowOk = true;
+    gNowMs = bumped ? now - (RTC_FAST_MS / 2) : now;
+  } else {
+    gNowOk = false;
+  }
 }
 static uint32_t subMilli() { return (millis() - gNowMs) % 1000; }
 
@@ -2248,7 +2263,11 @@ void loop() {
    * 屏幕黑着没人看时间，而计时/课表都以 gNow 为锚点、用 millis 偏移推进，
    * 不依赖轮询频率。唤醒时 screenWake() 会立即补读一次，所以醒来显示的
    * 时间永远是刚读到的，不会用到过期的 gNow。 */
-  if (!gScreenOff && now - lastRtc >= 1000) { lastRtc = now; rtcTick(); }
+  {
+    uint32_t rtcMs = (gScr == SCR_APP &&
+                      (gApp == APP_HOME || gApp == APP_PRECISE)) ? RTC_FAST_MS : 1000;
+    if (!gScreenOff && now - lastRtc >= rtcMs) { lastRtc = now; rtcTick(); }
+  }
 
   /* 倒计时归零 */
   if (gTdRun && tdRemain() == 0) {
