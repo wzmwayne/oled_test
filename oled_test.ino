@@ -1270,6 +1270,14 @@ static int idToHiddenApp(const char *bits, int len) {
 /* 网页配置页：显示 SSID / 密码 / IP / 客户端数。
  * 和蓝牙配置互斥：进这个页面会先关蓝牙，退出时关 AP。 */
 static void drawWifiConf() {
+  if (webcfgFailed()) {
+    clearBuf();
+    drawTitleBar("网页配置");
+    drawCenter(ROW1 + 4, "热点启动失败");
+    drawCenter(ROW2 + 4, "串口看 [WiFi] 日志");
+    drawCenter(ROW3 + 4, "* 重试");
+    return;
+  }
   if (!webcfgOn()) { drawLoading("网页配置", "启动热点", gAnimTick); return; }
   clearBuf();
   drawTitleBar("网页配置");

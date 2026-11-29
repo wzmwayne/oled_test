@@ -40,11 +40,39 @@ bool wifiApStart(const char *ssid, const char *pass, int channel) {
     appLog("[WiFi] setTxPower=%d 读回=%d(err=%d) 期望 34\r\n", ok ? 1 : 0, (int)cur, (int)e);
   }
 
-  bool up = (pass && *pass)
-              ? WiFi.softAP(ssid, pass, channel, 0, 4)
-              : WiFi.softAP(ssid, nullptr, channel, 0, 4);
+  /* WPA2 要求口令 8~63 字符：短于 8 会被 esp_wifi 直接拒掉，
+   * 这正是一开始"softAP 失败"的原因（那时生成的是 6 位数字）。 */
+  size_t plen = pass ? strlen(pass) : 0;
+  if (plen > 0 && plen < 8) {
+    appLog("[WiFi] 口令只有 %u 位，WPA2 至少要 8 位，改开开放网络\r\n", (unsigned)plen);
+    pass = nullptr;
+    plen = 0;
+  }
+
+  bool up = false;
+  for (int attempt = 0; attempt < 3 && !up; attempt++) {
+    if (attempt == 1) {                     /* 换信道再试 */
+      channel = (channel == 6) ? 1 : 6;
+      appLog("[WiFi] 重试 ch=%d\r\n", channel);
+    } else if (attempt == 2) {              /* 最后退回开放网络 */
+      appLog("[WiFi] 再失败就退回开放网络\r\n");
+      pass = nullptr;
+      plen = 0;
+      channel = 6;
+    }
+    WiFi.mode(WIFI_OFF);
+    delay(30);
+    WiFi.mode(WIFI_AP);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    up = (plen >= 8) ? WiFi.softAP(ssid, pass, channel, 0, 4, false,
+                                   WIFI_AUTH_WPA2_PSK, WIFI_CIPHER_TYPE_CCMP)
+                     : WiFi.softAP(ssid, nullptr, channel, 0, 4, false,
+                                   WIFI_AUTH_OPEN, WIFI_CIPHER_TYPE_NONE);
+    appLog("[WiFi] softAP 第 %d 次 = %d（%s, ch%d）\r\n",
+           attempt + 1, up ? 1 : 0, plen >= 8 ? "WPA2" : "开放", channel);
+  }
   if (!up) {
-    appLog("[WiFi] softAP 失败\r\n");
+    appLog("[WiFi] softAP 三次都失败，射频可能真的起不来\r\n");
     WiFi.mode(WIFI_OFF);
     return false;
   }

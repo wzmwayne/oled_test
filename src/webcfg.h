@@ -10,6 +10,7 @@
 void webcfgBegin();                 /* 起 AP + HTTP 服务 */
 void webcfgEnd();                   /* 关服务、关 AP */
 bool webcfgOn();
+bool webcfgFailed();                /* 上次启动是否失败 */
 const char *webcfgSsid();
 const char *webcfgPass();
 const char *webcfgIp();

@@ -32,6 +32,7 @@ static WebServer *gSrv = nullptr;
 static char  gSsid[24] = "OLED-Panel";
 static char  gPass[12] = "";
 static bool  gOn = false;
+static bool  gFail = false;         /* 上次启动失败，页面显示原因 */
 
 static File     gUp;
 static char     gUpName[40] = "";
@@ -39,6 +40,7 @@ static uint32_t gUpLen = 0;
 static bool     gUpBad = false;
 
 bool webcfgOn() { return gOn; }
+bool webcfgFailed() { return gFail; }
 const char *webcfgSsid() { return gSsid; }
 const char *webcfgPass() { return gPass; }
 const char *webcfgIp()   { return "192.168.4.1"; }
@@ -364,9 +366,18 @@ static void bindRoutes() {
 
 void webcfgBegin() {
   if (gOn) return;
-  snprintf(gPass, sizeof(gPass), "%06u", (unsigned)(100000u + (esp_random() % 900000u)));
+  gFail = false;
+  /* WPA2 口令必须 8~63 位：给 8 位数字，屏幕上用 1 倍字显示正好放得下 */
+  snprintf(gPass, sizeof(gPass), "%08u",
+           (unsigned)(10000000u + (esp_random() % 90000000u)));
   snprintf(gSsid, sizeof(gSsid), "OLED-%04X", (unsigned)(esp_random() & 0xFFFF));
-  if (!wifiApStart(gSsid, gPass, 6)) return;
+
+  if (!wifiApStart(gSsid, gPass, 6)) {
+    gFail = true;
+    gPass[0] = 0;
+    appLog("[web] 热点没起来，网页配置不可用\r\n");
+    return;
+  }
 
   gSrv = new WebServer(80);
   bindRoutes();
