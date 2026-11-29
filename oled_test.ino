@@ -1949,8 +1949,12 @@ static void handleKeys() {
         if (starS) gRdView = 1;
       } else {
         /* 正文：0/1 翻页，# 目录，* 回书目 */
+        bool turned = oneS || oneR || zeroS || zeroR;
         if (oneS  || oneR)  rdNext();
         if (zeroS || zeroR) rdPrev();
+        /* 翻页后复位走马灯：相邻两页首行文字相同时，FNV 一样不会自动复位，
+         * 新的一页会接着上一页的滚动偏移画，看起来像"缺字/错位"。 */
+        if (turned) mqHold();
         if (hashS) {
           if (rdTocCount() > 0) {
             gTocSel = rdCurrentTocIndex();   /* 直接定位到正在读的这章 */

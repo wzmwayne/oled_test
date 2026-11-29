@@ -848,24 +848,46 @@ void rdNext() {
   rdSaveProgress();
 }
 
-void rdPrev() {
-  if (!gOpen) return;
-
-  if (gHistN > 0) {
-    gStart = gHist[--gHistN];
-  } else {
-    /* 刚打开书时没有历史：从头翻到上一页（不往历史里塞东西） */
-    if (gStart == 0) return;
-    uint32_t target = gStart, prev = 0, cur = 0;
-    while (cur < target && cur < gSize) {
-      prev = cur;
-      gStart = cur;
-      uint32_t nx = layout(cur);
-      if (nx <= cur) break;              /* 防御：不前进就停 */
-      cur = nx;
-    }
-    gStart = prev;
+/* 本章起点：最后一个 <= pos 的目录偏移；没有目录（或 pos 在第一章之前）返回 0 */
+static uint32_t chapterStart(uint32_t pos) {
+  uint32_t best = 0;
+  for (int i = 0; i < gTocN; i++) {
+    if (gTocOff[i] > pos) break;          /* gTocOff 是递增的 */
+    best = gTocOff[i];
   }
+  return best;
+}
+
+void rdPrev() {
+  if (!gOpen || gStart == 0) return;
+
+  if (gHistN > 0) {                        /* 正常回溯：历史栈 */
+    gStart = gHist[--gHistN];
+    layout(gStart);
+    rdSaveProgress();
+    return;
+  }
+
+  /* 没有历史：只在"本章"内回扫，绝不从全书开头重排。
+   * 页边界不要求和上次完全一致，差一页无所谓；但大书从头扫要好几秒。 */
+  uint32_t target = gStart;
+  uint32_t chap = chapterStart(target);
+  if (target <= chap) {
+    /* 正好停在章首：退到上一章起点再往后数 */
+    if (chap == 0) return;
+    chap = chapterStart(chap - 1);
+  }
+
+  uint32_t cur = chap, prev = chap;
+  uint32_t t0 = millis();
+  while (cur < target) {
+    uint32_t nx = layout(cur);
+    if (nx <= cur) break;                  /* 防御：不前进就停 */
+    prev = cur;
+    cur = nx;
+    if ((uint32_t)(millis() - t0) > 400) break;   /* 超时就停在已算到的页 */
+  }
+  gStart = prev;
   layout(gStart);
   rdSaveProgress();
 }
