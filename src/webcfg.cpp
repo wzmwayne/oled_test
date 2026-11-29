@@ -26,6 +26,7 @@ extern bool appRtcWriteUnix(uint32_t ts);
 extern bool appRtcReadUnix(uint32_t *ts);
 extern int  btCfgGetTz();
 extern void btCfgSetTz(int tz);
+extern bool btIsConnected();
 
 #define BOOK_DIR "/books"
 #define PAGE_SZ  8

@@ -1264,10 +1264,12 @@ static char     gTiText[TI_MAX + 1] = "";
 static uint16_t gTiBits = 0;
 static uint8_t  gTiNBits = 0;
 static uint8_t  gTiTarget = 0;          /* 0=SSID 1=口令 */
+static int      gTiAfter  = APP_HOME;   /* 提交后回到哪一页 */
 static void   (*gTiDone)(const char *) = nullptr;
 
-static void tiBegin(uint8_t target, const char *initial, void (*done)(const char *)) {
+static void tiBegin(uint8_t target, const char *initial, void (*done)(const char *), int after) {
   gTiTarget = target;
+  gTiAfter  = after;
   gTiDone = done;
   snprintf(gTiText, sizeof(gTiText), "%s", initial ? initial : "");
   gTiBits = 0;
@@ -1323,7 +1325,7 @@ static void tiKey(bool zeroS, bool oneS, bool hashS, bool starS) {
       }
     } else if (c == 0x0D || c == 0x0A) {          /* 回车：提交 */
       tiSubmit();
-      goHome();
+      gApp = gTiAfter;
     } else if (c >= 0x20 && c < 0x7F) {           /* 普通可打印字符 */
       size_t l = strlen(gTiText);
       if (l < TI_MAX) { gTiText[l] = (char)c; gTiText[l + 1] = 0; }
@@ -1533,6 +1535,7 @@ static void enterApp(int id) {
   if (id == APP_BTCONF) btBegin();          /* 进页面异步启动蓝牙 */
   if (id == APP_READER) { gRdView = 0; gRdSel = 0; rdScan(); }  /* 先进书目 */
   if (id == APP_WIFICONF) { btEnd(); webcfgBegin(); }     /* 射频只有一套，先关蓝牙 */
+  if (id == APP_TEXTIN) tiBegin(0, "", nullptr, APP_HOME);  /* 编号进的空缓冲区 */
   if (id == APP_SCHEDULE) {                 /* 进课表就落在当前这节上 */
     gSchDay = 0;
     gSchSel = 0;
@@ -1718,7 +1721,7 @@ static void handleKeys() {
           snprintf(pw, sizeof(pw), "%s", webcfgPass());
           webcfgEnd();
           webcfgBeginEx(s, pw);
-        });
+        }, APP_WIFICONF);
         gApp = APP_TEXTIN;
       } else if (zeroS) {
         tiBegin(1, webcfgPass(), [](const char *s) {
@@ -1727,7 +1730,7 @@ static void handleKeys() {
           webcfgEnd();
           if (strlen(s) < 8) { webcfgBeginEx(ss, nullptr); appToast("口令<8，已开开放", 1500); }
           else               webcfgBeginEx(ss, s);
-        });
+        }, APP_WIFICONF);
         gApp = APP_TEXTIN;
       } else if (starS) { webcfgEnd(); webcfgBegin(); }
       break;
