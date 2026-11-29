@@ -27,6 +27,7 @@
 #include "src/btconf.h"
 #include "src/timetable.h"
 #include "src/reader.h"
+#include "src/wifiap.h"
 #include <time.h>
 #include <Preferences.h>
 
@@ -1786,6 +1787,8 @@ static void printInfo() {
        (gWakeLocks & WL_STOPWATCH) ? "正计时 " : "",
        (gWakeLocks & WL_TIMER) ? "倒计时" : "");
   logf("字库    : %s\r\n", gFontOk ? "已 mmap" : "未加载");
+  logf("WiFi    : %s%s\r\n", wifiApOn() ? "AP " : "关",
+       wifiApOn() ? wifiApIp() : "");
   if (gFontOk)
     logf("字库读取: tierB 解压 %u 次，失败 %u，缺字 %u\r\n",
          (unsigned)gFontBlkLoads, (unsigned)gFontBlkFail, (unsigned)gFontMiss);
@@ -1814,6 +1817,8 @@ static void handleCmd(char *cmd) {
     logf("  verbose on|off                   心跳日志（排查卡顿用）\r\n");
     logf("  loglevel 0..5                    核心库日志级别（编译默认 0=关）\r\n");
     logf("  ls                               列 LittleFS 文件\r\n");
+    logf("  wifitest [on|off] [ssid] [pass]  起 8.5dBm 的测试 AP（诊断射频）\r\n");
+    logf("  wifiscan                         扫周边热点（会先关掉 AP）\r\n");
     logf("==============================\r\n\r\n");
   }
   else if (!strcasecmp(cmd, "light") && args) {
@@ -1844,6 +1849,26 @@ static void handleCmd(char *cmd) {
   else if (!strcasecmp(cmd, "verbose") && args) {
     gVerbose = !strcasecmp(args, "on");
     logf("[命令] 心跳 %s\r\n", gVerbose ? "开" : "关");
+  }
+  else if (!strcasecmp(cmd, "wifitest")) {
+    if (args && !strcasecmp(args, "off")) {
+      wifiApStop();
+    } else {
+      char ssid[33] = "OLED-TEST";
+      char pass[64] = "";
+      if (args && *args) {
+        char *sp2 = strchr(args, ' ');
+        if (sp2) { *sp2 = 0; snprintf(pass, sizeof(pass), "%s", sp2 + 1); }
+        snprintf(ssid, sizeof(ssid), "%s", args);
+      }
+      if (!wifiApStart(ssid, pass, 6))
+        logf("[WiFi] 起不来，看上面日志\r\n");
+    }
+  }
+  else if (!strcasecmp(cmd, "wifiscan")) {
+    static char buf[1024];
+    int n = wifiScan(buf, sizeof(buf));
+    logf("[WiFi] 扫描到 %d 个：\r\n%s", n, buf);
   }
   else if (!strcasecmp(cmd, "ls")) {
     if (!gFsOk) { logf("[命令] 未挂载\r\n"); return; }
@@ -1961,6 +1986,7 @@ void loop() {
   keysPoll();
   if (Serial) cmdPoll(Serial);
   btPoll();
+  wifiApPoll();
 
   uint32_t now = millis();
 

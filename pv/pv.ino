@@ -22,6 +22,7 @@
 #include <esp_random.h>
 #include "miniz.h"
 #include "font_wqy14.h"
+#include "lyrics_data.h"   /* 由 tools/gen_lyrics.py 从 lyrics.txt 生成 */
 
 #define OLED_SDA   6
 #define OLED_SCL   7
@@ -235,6 +236,83 @@ static void bigText(int y, const char *s) {
 }
 static void smallText(int y, const char *s) {
   drawTextMode((SCREEN_W - textWidth(s, 1)) / 2, y, s, 1, true);
+}
+
+/* ==================== 歌词 ====================
+ * 底部 32px 留给歌词（效果在上半屏），当前句整句显示：放得下居中一行，
+ * 放不下自动折成两行；每拍轻微上跳 1~2px，句首带打字机效果。
+ */
+#define LYR_TOP   32
+#define LYR_MAXW  (SCREEN_W - 6)
+
+static int lyrIndex(float t) {
+  if (LYR_N <= 0) return -1;
+  uint32_t ms = (uint32_t)(t * 1000.0f);
+  int lo = 0, hi = LYR_N - 1, best = -1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    if (LYR[mid].ms <= ms) { best = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return best;
+}
+
+/* 按像素宽折行，返回行数（最多 2 行） */
+static int wrapLyric(const char *s, char out[2][64]) {
+  int line = 0, w = 0, o = 0;
+  while (*s && line < 2) {
+    const char *q = s;
+    uint32_t cp = utf8Next(q);
+    const wqy14_glyph_t *g = findGlyph(cp);
+    int gw = g ? g->w : 8;
+    if (w + gw > LYR_MAXW && o > 0) {
+      out[line][o] = 0;
+      line++; o = 0; w = 0;
+      continue;                     /* 这个字放到下一行 */
+    }
+    int n = (int)(q - s);
+    if (o + n < 63) { memcpy(out[line] + o, s, n); o += n; }
+    w += gw;
+    s = q;
+  }
+  if (line < 2) out[line][o] = 0;
+  return (o > 0 || line > 0) ? line + 1 : 0;
+}
+
+/* 一行歌词：放得下居中，放不下从右往左滚（保证整句都能看到） */
+static void lyricRow(int y, const char *t, float ms) {
+  if (!t || !*t) return;
+  int w = textWidth(t, 1);
+  int dy = (beatPhase() < 0.18f) ? -2 : 0;      /* 每拍上跳 2px */
+  if (w <= SCREEN_W - 4) {
+    smallText(y + dy, t);
+    return;
+  }
+  int off = (int)(ms / 18.0f);                  /* 18ms 走 1px */
+  int max = w - (SCREEN_W - 4);
+  if (off > max) off = max;
+  drawText(2 - off, y + dy, t);
+}
+
+static void drawLyricLine(int idx, float localMs) {
+  if (idx < 0 || idx >= LYR_N) return;
+  const char *t = LYR[idx].txt;
+  if (!t || !*t) return;
+
+  /* 句首 300ms 打字机 */
+  if (localMs < 300.0f) {
+    int show = (int)(localMs / 30.0f) + 1;
+    char cut[64]; int o = 0, k = 0;
+    while (*t && k < show) {
+      const char *q = t; utf8Next(q);
+      int len = (int)(q - t);
+      if (o + len < 63) { memcpy(cut + o, t, len); o += len; }
+      t = q; k++;
+    }
+    cut[o] = 0;
+    smallText(44, cut);
+    return;
+  }
+  lyricRow(44, t, localMs);
 }
 
 /* ==================== 节拍 ==================== */
@@ -505,6 +583,19 @@ static void playFrame(float t) {
     case FX_HEART:     fxHeart(); break;
     case FX_WORLD:     fxWorld(); break;
     default:           fxLogo(p); break;
+  }
+
+  /* 歌词：当前句整句显示，底部带上盖掉效果，保证可读 */
+  {
+    int li = lyrIndex(t);
+    if (li >= 0) {
+      float local = t - LYR[li].ms / 1000.0f;
+      float next  = (li + 1 < LYR_N) ? LYR[li + 1].ms / 1000.0f : 1e9f;
+      if (t < next) {
+        fillRect(0, LYR_TOP - 2, SCREEN_W - 1, SCREEN_H - 1);   /* 清出黑底 */
+        drawLyricLine(li, local * 1000.0f);
+      }
+    }
   }
 
   /* 章节号只在开场 2 秒出现，避免固定位置长亮（烧屏） */
