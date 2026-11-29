@@ -1258,9 +1258,10 @@ static void drawWifiConf() {
 }
 
 /* ---------------- 二进制输入法 ----------------
- * 只用 4 个键敲 ASCII：下面一行是 0/1 位，凑满 8 位按 # 转成一个字符
+ * 只用 4 个键敲 ASCII：下面一行是 0/1 位，凑满 8 位立刻自动转成一个字符
  * 追加到上面一行；转出来是退格(0x08/0x7F)就删掉最后一个字符，
  * 是回车(0x0D/0x0A)就提交。短按 * 清空当前位，长按 * 回主页。
+ * # 是"提交"：不足 8 位的半截位直接丢掉。
  */
 #define TI_MAX 32
 static char     gTiText[TI_MAX + 1] = "";
@@ -1290,7 +1291,7 @@ static void tiSubmit() {
 static void drawTextInput() {
   char title[16], cnt[12];
   snprintf(title, sizeof(title), "%s", gTiTarget ? "输入口令" : "输入SSID");
-  snprintf(cnt, sizeof(cnt), "%d/8%s", gTiNBits, gTiNBits >= 8 ? "#" : "");
+  snprintf(cnt, sizeof(cnt), "%d/8", gTiNBits);
   drawTitleBarRight(title, cnt);
 
   /* 第一行：已输入的字符，太长就显示尾部（留 1px 边距，别贴边） */
@@ -1310,32 +1311,41 @@ static void drawTextInput() {
   drawText(2, 34, o ? b : "_");
 }
 
-/* zeroCnt/oneCnt 是这一轮要压进多少位：短按 1 下，长按按住会连发。 */
+/* 把已经凑满的 8 位转成一个字符：追加 / 退格 / 提交 */
+static void tiConvert() {
+  uint8_t c = (uint8_t)gTiBits;
+  gTiBits = 0; gTiNBits = 0;
+  if (c == 0x08 || c == 0x7F) {                   /* 退格：删掉最后一个字符 */
+    size_t l = strlen(gTiText);
+    if (l > 0) {
+      size_t k = l - 1;
+      while (k > 0 && ((uint8_t)gTiText[k] & 0xC0) == 0x80) k--;
+      gTiText[k] = 0;
+    }
+  } else if (c == 0x0D || c == 0x0A) {            /* 回车：直接提交 */
+    tiSubmit();
+    gApp = gTiAfter;
+  } else if (c >= 0x20 && c < 0x7F) {             /* 普通可打印字符 */
+    size_t l = strlen(gTiText);
+    if (l < TI_MAX) { gTiText[l] = (char)c; gTiText[l + 1] = 0; }
+  } else {
+    toast("不可打印", 900);
+  }
+}
+
+/* zeroCnt/oneCnt 是这一轮要压进多少位：短按 1 下，长按按住会连发。
+ * 满 8 位立刻自动转换；# 是提交（半截位丢掉）。 */
 static void tiKey(uint8_t zeroCnt, uint8_t oneCnt, bool hashS, bool starS) {
   while (zeroCnt-- && gTiNBits < 8) { gTiBits = (uint16_t)(gTiBits << 1); gTiNBits++; }
   while (oneCnt--  && gTiNBits < 8) { gTiBits = (uint16_t)((gTiBits << 1) | 1); gTiNBits++; }
   if (starS) { gTiBits = 0; gTiNBits = 0; }
 
-  if (hashS) {
-    if (gTiNBits != 8) { toast("需要 8 位", 900); return; }
-    uint8_t c = (uint8_t)gTiBits;
+  if (gTiNBits >= 8) tiConvert();                 /* 满 8 位自动转换，不用按 # */
+
+  if (hashS) {                                    /* # 提交 */
     gTiBits = 0; gTiNBits = 0;
-    if (c == 0x08 || c == 0x7F) {                 /* 退格 */
-      size_t l = strlen(gTiText);
-      if (l > 0) {
-        size_t k = l - 1;
-        while (k > 0 && ((uint8_t)gTiText[k] & 0xC0) == 0x80) k--;
-        gTiText[k] = 0;
-      }
-    } else if (c == 0x0D || c == 0x0A) {          /* 回车：提交 */
-      tiSubmit();
-      gApp = gTiAfter;
-    } else if (c >= 0x20 && c < 0x7F) {           /* 普通可打印字符 */
-      size_t l = strlen(gTiText);
-      if (l < TI_MAX) { gTiText[l] = (char)c; gTiText[l + 1] = 0; }
-    } else {
-      toast("不可打印", 900);
-    }
+    tiSubmit();
+    gApp = gTiAfter;
   }
 }
 
