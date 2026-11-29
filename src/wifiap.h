@@ -9,6 +9,7 @@
 #include <stddef.h>
 
 bool wifiApStart(const char *ssid, const char *pass, int channel);
+/* 用给定口令起 AP（口令为空=开放网络，短于 8 位会被自动置空） */
 void wifiApStop();
 void wifiApPoll();                 /* 主循环里调，打印状态变化 */
 bool wifiApOn();

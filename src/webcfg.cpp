@@ -15,6 +15,7 @@
 #include <ArduinoJson.h>
 #include <esp_random.h>
 #include <string.h>
+#include <time.h>
 #include "miniz.h"
 #include "timetable.h"
 #include "reader.h"
@@ -92,17 +93,37 @@ static void sanitizeName(const char *in, char *out, size_t n) {
 static void apiInfo() {
   JsonDocument d;
   d["ok"] = true;
-  d["ip"] = webcfgIp();
   d["ssid"] = gSsid;
+  d["ip"] = webcfgIp();
   d["clients"] = webcfgClients();
-  d["free"] = (uint32_t)(LittleFS.totalBytes() - LittleFS.usedBytes());
-  d["total"] = (uint32_t)LittleFS.totalBytes();
-  d["heap"] = (uint32_t)ESP.getFreeHeap();
-  d["uptime"] = (uint32_t)(millis() / 1000);
+  d["chip"] = ESP.getChipModel();
+  d["mhz"] = (uint32_t)ESP.getCpuFreqMHz();
+  d["sdk"] = ESP.getSdkVersion();
+  d["fw"] = (uint32_t)(ESP.getSketchSize() / 1024);
+  d["heap"] = (uint32_t)(ESP.getFreeHeap() / 1024);
+  d["heapmin"] = (uint32_t)(ESP.getMinFreeHeap() / 1024);
+  d["up"] = (uint32_t)(millis() / 1000);
+  d["fsfree"] = (uint32_t)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024);
+  d["fstotal"] = (uint32_t)(LittleFS.totalBytes() / 1024);
   d["tt"] = ttCount();
   d["tz"] = btCfgGetTz();
+  d["bt"] = btIsConnected();
   uint32_t ts = 0;
-  d["ts"] = appRtcReadUnix(&ts) ? ts : 0;
+  if (appRtcReadUnix(&ts)) {
+    d["ts"] = ts;
+    /* 设备本地时间也直接给出来，网页不用再猜时区 */
+    time_t tt = (time_t)ts + (time_t)btCfgGetTz() * 3600;
+    struct tm tmv;
+    gmtime_r(&tt, &tmv);
+    char b[24];
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    d["local"] = b;
+  } else {
+    d["ts"] = 0;
+    d["local"] = "-";
+  }
   jsonDoc(d);
 }
 
@@ -294,6 +315,7 @@ static bool pageSend() {
     gSrv->send(500, "text/plain", "page err");
     return false;
   }
+  pageBuf[WEBPAGE_LEN] = 0;      /* send_P 靠 strlen 求长度，没这个 0 会多吐一段垃圾 */
   gSrv->send_P(200, "text/html; charset=utf-8", (const char *)pageBuf);
   return true;
 }
@@ -311,6 +333,24 @@ static void bindRoutes() {
   gSrv->on("/api/book", HTTP_DELETE, apiBookDel);
   gSrv->on("/api/book", HTTP_POST, apiBookUploadDone, handleUpload);
   gSrv->onNotFound([]() { gSrv->send(404, "text/plain", "not found"); });
+}
+
+/* 用屏幕上输入法敲出来的 SSID/口令起 AP */
+void webcfgBeginEx(const char *ssid, const char *pass) {
+  if (gOn) return;
+  gFail = false;
+  snprintf(gSsid, sizeof(gSsid), "%s", (ssid && *ssid) ? ssid : "OLED-Panel");
+  snprintf(gPass, sizeof(gPass), "%s", pass ? pass : "");
+  if (!wifiApStart(gSsid, gPass, 6)) {
+    gFail = true;
+    appLog("[web] ap fail\n");
+    return;
+  }
+  gSrv = new WebServer(80);
+  bindRoutes();
+  gSrv->begin();
+  gOn = true;
+  appLog("[web] %s pw %s\n", webcfgIp(), gPass);
 }
 
 void webcfgBegin() {

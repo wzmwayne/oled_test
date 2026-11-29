@@ -7,7 +7,8 @@
 #pragma once
 #include <stdbool.h>
 
-void webcfgBegin();                 /* 起 AP + HTTP 服务 */
+void webcfgBegin();                 /* 起 AP + HTTP 服务（随机 SSID/口令） */
+void webcfgBeginEx(const char *ssid, const char *pass);   /* 用指定 SSID/口令 */
 void webcfgPoll();                  /* 主循环每轮调：处理 HTTP 请求 */
 void webcfgEnd();                   /* 关服务、关 AP */
 bool webcfgOn();

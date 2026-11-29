@@ -768,7 +768,7 @@ static void tdStopClear() { gTdRun = false; gTdTotal = 0; wakeLockRelease(WL_TIM
 /* ==================== 界面状态 ==================== */
 enum AppId {
   APP_HOME = 0, APP_PRECISE, APP_STOPWATCH, APP_TIMER, APP_SCHEDULE,  /* 菜单可见 */
-  APP_READER, APP_BTCONF, APP_WIFICONF,                              /* 隐藏，靠 ID 进 */
+  APP_READER, APP_BTCONF, APP_WIFICONF, APP_TEXTIN,                  /* 隐藏，靠 ID 进 */
   APP_COUNT
 };
 #define MENU_COUNT 5          /* 菜单只列前 5 项 */
@@ -782,7 +782,7 @@ enum Screen { SCR_APP, SCR_MENU, SCR_ID };
 
 static const char *APP_NAME[APP_COUNT] = {
   "主页", "精确时钟", "正计时", "倒计时", "课表",
-  "阅读器", "蓝牙配置", "网页配置"
+  "阅读器", "蓝牙配置", "网页配置", "输入法"
 };
 
 static int      gApp = APP_HOME;
@@ -1211,6 +1211,7 @@ static int idToAppRaw(const char *bits, int len) {
     case 5: return APP_BTCONF;
     case 7: return APP_SCHEDULE;
     case 8: return APP_WIFICONF;      /* 1000 */
+    case 9: return APP_TEXTIN;        /* 1001 */
     default: return -1;
   }
 }
@@ -1249,7 +1250,87 @@ static void drawWifiConf() {
   snprintf(b, sizeof(b), "%s", webcfgPass());
   drawCenterScaled(32, b, 1);
   snprintf(b, sizeof(b), "%s %d台", webcfgIp(), webcfgClients());
-  drawCenter(52, b);
+  drawCenter(40, b);
+  drawCenter(54, "#SSID 0口令 *重来");
+}
+
+/* ---------------- 二进制输入法 ----------------
+ * 只用 4 个键敲 ASCII：下面一行是 0/1 位，凑满 8 位按 # 转成一个字符
+ * 追加到上面一行；转出来是退格(0x08/0x7F)就删掉最后一个字符，
+ * 是回车(0x0D/0x0A)就提交。短按 * 清空当前位，长按 * 回主页。
+ */
+#define TI_MAX 32
+static char     gTiText[TI_MAX + 1] = "";
+static uint16_t gTiBits = 0;
+static uint8_t  gTiNBits = 0;
+static uint8_t  gTiTarget = 0;          /* 0=SSID 1=口令 */
+static void   (*gTiDone)(const char *) = nullptr;
+
+static void tiBegin(uint8_t target, const char *initial, void (*done)(const char *)) {
+  gTiTarget = target;
+  gTiDone = done;
+  snprintf(gTiText, sizeof(gTiText), "%s", initial ? initial : "");
+  gTiBits = 0;
+  gTiNBits = 0;
+}
+
+static void tiSubmit() {
+  if (gTiDone) gTiDone(gTiText);
+  gTiDone = nullptr;
+}
+
+static void drawTextInput() {
+  char title[16];
+  snprintf(title, sizeof(title), "输入%s", gTiTarget ? "口令" : "SSID");
+  drawTitleBar(title);
+
+  /* 第一行：已输入的字符，太长就显示尾部 */
+  int w = textWidthScaled(gTiText, 1);
+  int x = 0;
+  if (w > SCREEN_W) x = SCREEN_W - w;
+  drawText(x, 18, gTiText);
+
+  /* 第二行：正在敲的位 */
+  char b[20];
+  int o = 0;
+  for (int i = 0; i < gTiNBits; i++) b[o++] = ((gTiBits >> (gTiNBits - 1 - i)) & 1) ? '1' : '0';
+  b[o] = 0;
+  if (gTiNBits < 8) { b[o++] = '_'; b[o] = 0; }
+  drawText(2, 34, o ? b : "_");
+
+  /* 第三行：位数提示 */
+  char h[24];
+  snprintf(h, sizeof(h), "%d/8  #转换", gTiNBits);
+  drawText(2, 50, h);
+}
+
+/* 返回 true 表示这帧要重画 */
+static void tiKey(bool zeroS, bool oneS, bool hashS, bool starS) {
+  if (zeroS && gTiNBits < 8) { gTiBits = (gTiBits << 1) | 0; gTiNBits++; }
+  if (oneS  && gTiNBits < 8) { gTiBits = (gTiBits << 1) | 1; gTiNBits++; }
+  if (starS) { gTiBits = 0; gTiNBits = 0; }
+
+  if (hashS) {
+    if (gTiNBits != 8) { toast("需要 8 位", 900); return; }
+    uint8_t c = (uint8_t)gTiBits;
+    gTiBits = 0; gTiNBits = 0;
+    if (c == 0x08 || c == 0x7F) {                 /* 退格 */
+      size_t l = strlen(gTiText);
+      if (l > 0) {
+        size_t k = l - 1;
+        while (k > 0 && ((uint8_t)gTiText[k] & 0xC0) == 0x80) k--;
+        gTiText[k] = 0;
+      }
+    } else if (c == 0x0D || c == 0x0A) {          /* 回车：提交 */
+      tiSubmit();
+      goHome();
+    } else if (c >= 0x20 && c < 0x7F) {           /* 普通可打印字符 */
+      size_t l = strlen(gTiText);
+      if (l < TI_MAX) { gTiText[l] = (char)c; gTiText[l + 1] = 0; }
+    } else {
+      toast("不可打印", 900);
+    }
+  }
 }
 
 /* 蓝牙配置页：启动中显示加载动画，就绪后显示 PIN 与状态 */
@@ -1624,9 +1705,31 @@ static void handleKeys() {
       }
       break;
 
+    case APP_TEXTIN:
+      if (starS) { gTiBits = 0; gTiNBits = 0; }
+      else tiKey(zeroS, oneS, hashS, false);
+      break;
+
     case APP_WIFICONF:
-      /* 短按 *：换一组 SSID/密码并重启热点 */
-      if (starS) { webcfgEnd(); webcfgBegin(); }
+      /* # 改 SSID、0 改口令（走二进制输入法）；* 重新随机生成 */
+      if (hashS) {
+        tiBegin(0, webcfgSsid(), [](const char *s) {
+          char pw[16];
+          snprintf(pw, sizeof(pw), "%s", webcfgPass());
+          webcfgEnd();
+          webcfgBeginEx(s, pw);
+        });
+        gApp = APP_TEXTIN;
+      } else if (zeroS) {
+        tiBegin(1, webcfgPass(), [](const char *s) {
+          char ss[24];
+          snprintf(ss, sizeof(ss), "%s", webcfgSsid());
+          webcfgEnd();
+          if (strlen(s) < 8) { webcfgBeginEx(ss, nullptr); appToast("口令<8，已开开放", 1500); }
+          else               webcfgBeginEx(ss, s);
+        });
+        gApp = APP_TEXTIN;
+      } else if (starS) { webcfgEnd(); webcfgBegin(); }
       break;
 
     case APP_BTCONF:
@@ -1938,6 +2041,7 @@ void loop() {
           case APP_READER:    drawReader(); break;
           case APP_BTCONF:    drawBtConf(); break;
           case APP_WIFICONF:  drawWifiConf(); break;
+          case APP_TEXTIN:    drawTextInput(); break;
         }
       }
       drawToast();
