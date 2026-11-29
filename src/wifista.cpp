@@ -39,6 +39,8 @@ static int      gScanN = 0;
 enum { WS_OFF = 0, WS_CONN, WS_OK, WS_FAIL };
 static uint8_t  gState = WS_OFF;
 static uint32_t gDeadline = 0;
+static uint32_t gSyncNext = 0;
+static uint8_t  gSyncTries = 0;
 static int      gTrying = -1;
 static bool     gNeedSync = false;
 static char     gCur[WF_SSID_MAX + 1] = "";
@@ -199,6 +201,8 @@ int wifiStaConnectIndex(int i) {
   gState = WS_CONN;
   gDeadline = millis() + CONN_MS;
   gNeedSync = true;
+  gSyncTries = 0;
+  gSyncNext = 0;
   return 0;
 }
 
@@ -253,9 +257,13 @@ void wifiStaPoll() {
 
 void wifiStaSyncStep() {
   if (!gNeedSync || gState != WS_OK) return;
-  gNeedSync = false;                       /* 只试一次，失败也不反复阻塞主循环 */
+  if ((int32_t)(millis() - gSyncNext) < 0) return;
+  if (gSyncTries >= 3) { gNeedSync = false; return; }
+  gSyncTries++;
+  gSyncNext = millis() + 20000;            /* 失败退避 20 秒，最多试 3 次 */
   bool ok = wifiTimeSync();
-  appLog("[sta] ntp %s\n", ok ? "ok" : "fail");
+  if (ok) gNeedSync = false;
+  appLog("[sta] ntp %s %d\n", ok ? "ok" : "fail", (int)gSyncTries);
 }
 
 /* ==================== 扫描 ==================== */
@@ -265,6 +273,7 @@ int wifiStaScan() {
   if (ESP.getFreeHeap() < 40000) return -5;
 
   WiFi.persistent(false);
+  if (WiFi.getMode() != WIFI_STA) WiFi.mode(WIFI_STA);   /* 扫描要求 STA 模式开着 */
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
   int n = WiFi.scanNetworks(false, false);
   if (n < 0) return n;
@@ -294,13 +303,15 @@ bool wifiTimeSync() {
   if (gState != WS_OK) return false;
   if (ESP.getFreeHeap() < 40000) return false;
 
+  /* 有些内网只放行国内源：pool.ntp.org 解析不到就换 ntp.aliyun.com */
   IPAddress ip;
-  if (!WiFi.hostByName("pool.ntp.org", ip)) {
-    appLog("[ntp] dns fail\n");
-    return false;
+  const char *hosts[2] = { "pool.ntp.org", "ntp.aliyun.com" };
+  bool resolved = false;
+  for (int i = 0; i < 2 && !resolved; i++) {
+    resolved = WiFi.hostByName(hosts[i], ip) && ip != IPAddress(0, 0, 0, 0);
+    if (!resolved) appLog("[ntp] dns %s fail\n", hosts[i]);
   }
-  /* 有些内网只放行国内源，pool.ntp.org 解析不到就换 ntp.aliyun.com */
-  if (ip == IPAddress(0, 0, 0, 0)) return false;
+  if (!resolved) return false;
 
   WiFiUDP udp;
   if (!udp.begin(2390)) return false;
