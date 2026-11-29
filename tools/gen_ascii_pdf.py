@@ -65,6 +65,16 @@ doc = f"""<!doctype html>
         font-size: 17pt; font-weight: 700; margin: 0 0 1.6mm 0; }}
   .sub {{ font-family: "DejaVu Sans", "Noto Sans CJK SC", sans-serif;
           font-size: 8.6pt; color: #555; margin: 0 0 3.4mm 0; }}
+  .ctl {{ display: grid; grid-template-columns: 24mm repeat(4, 1fr); gap: 1.6mm;
+          align-items: center; margin: 0 0 2.8mm 0; padding: 1.2mm 1.6mm;
+          background: #f2f2f2; border-left: .9mm solid #333;
+          font-family: "DejaVu Sans Mono", "Noto Sans CJK SC", monospace;
+          font-size: 7.9pt; white-space: nowrap; }}
+  .ctlt {{ font-family: "DejaVu Sans", "Noto Sans CJK SC", sans-serif;
+           font-size: 7.2pt; color: #666; }}
+  .chip b {{ font-weight: 700; }}
+  .chip em {{ font-family: "Noto Sans CJK SC", "DejaVu Sans", sans-serif;
+              font-style: normal; font-size: 7.8pt; }}
   .cols {{ display: flex; gap: 6mm; }}
   table {{ border-collapse: collapse; table-layout: fixed; width: 90mm; }}
   th {{ font-family: "DejaVu Sans", "Noto Sans CJK SC", sans-serif;
@@ -72,7 +82,7 @@ doc = f"""<!doctype html>
         padding: 0 0 1.1mm 0; border-bottom: .4mm solid #333; }}
   th.b {{ width: 22.5mm; }} th.h {{ width: 10mm; }} th.d {{ width: 10mm; }}
   th.c {{ width: 10mm; text-align: center; }} th.n {{ width: 37.5mm; }}
-  td {{ font-size: 10.2pt; height: 5.3mm; line-height: 5.3mm; padding: 0 0 0 1.4mm;
+  td {{ font-size: 10.4pt; height: 5.45mm; line-height: 5.45mm; padding: 0 0 0 1.4mm;
         vertical-align: middle; }}
   /* 列分割线：二进制 | HEX | DEC | 字符 | 字符名 */
   th + th, td + td {{ border-left: .22mm solid #c2c2c2; }}
@@ -82,7 +92,7 @@ doc = f"""<!doctype html>
   td.h, td.d {{ color: #333; }}
   td.c {{ text-align: center; }}
   .glyph {{ font-family: "DejaVu Sans", "DejaVu Sans Mono", monospace;
-            font-size: 11.5pt; font-weight: 600; }}
+            font-size: 12pt; font-weight: 600; }}
   .sym {{ color: #000; }}
   td.n {{ font-family: "Noto Sans CJK SC", "DejaVu Sans", sans-serif;
           font-size: 8pt; color: #4a4a4a; }}
@@ -96,7 +106,13 @@ doc = f"""<!doctype html>
 </style></head>
 <body><div class="page">
   <h1>ASCII 二进制对照表</h1>
-  <p class="sub">可打印区 0x20–0x7E（十进制 32–126），先读左列到底、再接右列；二进制 8 位，高位在左，按 4 位一组分开读。</p>
+  <div class="ctl">
+    <span class="ctlt">控制字符</span>
+    <span class="chip"><b>0000 1000</b> 08 <em>退格 BS</em></span>
+    <span class="chip"><b>0000 1010</b> 0A <em>换行 LF</em></span>
+    <span class="chip"><b>0000 1101</b> 0D <em>回车 CR</em></span>
+    <span class="chip"><b>0111 1111</b> 7F <em>删除 DEL</em></span>
+  </div>
   <div class="cols">
     {table(0x20, 0x4F, 1)}
     {table(0x50, 0x7E, 0)}
