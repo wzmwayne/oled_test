@@ -67,6 +67,7 @@ static int gTzHour = 8;
  * 不做 gamma、不做百分比换算，0 键降一档、1 键升一档，立即存 NVS。 */
 static const uint8_t BR_REG[5] = { 0x08, 0x30, 0x60, 0x90, 0xCF };
 #define BR_N 5
+#define OLED_CONTRAST 0x7F   /* 仅 oledInit 的初始值，运行时由 BR_REG 覆盖 */
 static int      gBrIdx        = 2;    /* 0..4，对应 BR_REG[] */
 
 #define LED_PIN   8
@@ -568,6 +569,191 @@ static void contrastStep(int dir) {
   toast(b, 800);
 }
 
+static void drawCenterScaled(int y, const char *s, uint8_t sc) {
+  int x = (SCREEN_W - textWidthScaled(s, sc)) / 2;
+  drawTextMode(x < 0 ? 0 : x, y, s, sc, true);
+}
+
+/* ==================== DS3231 ==================== */
+static inline uint8_t bcd2dec(uint8_t b) { return (b >> 4) * 10 + (b & 0x0F); }
+static inline uint8_t dec2bcd(uint8_t d) { return ((d / 10) << 4) | (d % 10); }
+
+static int weekdayFromDate(int y, int m, int d) {
+  static const int t[] = {0,3,2,5,0,3,5,1,4,6,2,4};
+  if (m < 3) y -= 1;
+  return (y + y/4 - y/100 + y/400 + t[m-1] + d) % 7;
+}
+static const char *WEEK_CN[7] = {"日","一","二","三","四","五","六"};
+
+/* weekdayFromDate 返回 0=周日，而课表/APP 的 day 是 1=周一…7=周日。
+   这里统一换算，别在各处再拍 +1。 */
+static int weekdayIso(int y, int m, int d) {
+  int w = weekdayFromDate(y, m, d);
+  return w == 0 ? 7 : w;
+}
+
+static bool dsReadRaw(uint8_t reg, uint8_t *out, uint8_t len) {
+  Wire.beginTransmission(DS3231_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)DS3231_ADDR, len) != len) return false;
+  for (uint8_t i = 0; i < len; i++) out[i] = Wire.read();
+  return true;
+}
+static bool dsWriteRaw(uint8_t reg, const uint8_t *in, uint8_t len) {
+  Wire.beginTransmission(DS3231_ADDR);
+  Wire.write(reg);
+  for (uint8_t i = 0; i < len; i++) Wire.write(in[i]);
+  return Wire.endTransmission() == 0;
+}
+static bool dsReadTime(RtcTime &t) {
+  uint8_t b[7];
+  if (!dsReadRaw(0x00, b, 7)) return false;
+  t.second = bcd2dec(b[0] & 0x7F);
+  t.minute = bcd2dec(b[1] & 0x7F);
+  t.hour   = bcd2dec(b[2] & 0x3F);
+  t.day    = bcd2dec(b[4] & 0x3F);
+  t.month  = bcd2dec(b[5] & 0x1F);
+  t.year   = 2000 + bcd2dec(b[6]);
+  return true;
+}
+/* Unix 时间戳（客户端已按本地时区加好偏移）<-> DS3231 本地时间 */
+static bool dsWriteTimeRaw(const RtcTime &t);
+static bool dsReadTime(RtcTime &t);
+static bool dsReadTimeFwd(RtcTime &t);
+
+bool appRtcWriteUnix(uint32_t ts) {
+  /* 入参是 UTC 秒；RTC 存本地时间，所以先加上时区偏移 */
+  time_t tt = (time_t)((int32_t)ts + (int32_t)gTzHour * 3600);
+  struct tm tmv;
+  gmtime_r(&tt, &tmv);
+  RtcTime rt;
+  rt.year   = (uint16_t)(tmv.tm_year + 1900);
+  rt.month  = (uint8_t)(tmv.tm_mon + 1);
+  rt.day    = (uint8_t)tmv.tm_mday;
+  rt.hour   = (uint8_t)tmv.tm_hour;
+  rt.minute = (uint8_t)tmv.tm_min;
+  rt.second = (uint8_t)tmv.tm_sec;
+  bool ok = dsWriteTimeRaw(rt);
+  return ok;
+}
+
+/* newlib 没暴露 timegm，自己按 Howard Hinnant 算法算距 1970-01-01 的天数 */
+static int32_t daysFromEpoch(int y, int m, int d) {
+  y -= (m <= 2);
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
+  unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097 + (int)doe - 719468;
+}
+
+bool appRtcReadUnix(uint32_t *ts) {
+  RtcTime t;
+  if (!dsReadTimeFwd(t)) return false;
+  int32_t days = daysFromEpoch(t.year, t.month, t.day);
+  /* RTC 里是本地时间，减掉时区偏移还原成 UTC 秒 */
+  int64_t local = (int64_t)days * 86400
+                + (int64_t)t.hour * 3600
+                + (int64_t)t.minute * 60
+                + (int64_t)t.second;
+  int64_t utc = local - (int64_t)gTzHour * 3600;
+  if (utc < 0) utc = 0;
+  *ts = (uint32_t)utc;
+  return true;
+}
+
+static bool dsReadTimeFwd(RtcTime &t) { return dsReadTime(t); }
+
+static bool dsWriteTimeRaw(const RtcTime &t) {
+  uint8_t b[7];
+  b[0] = dec2bcd(t.second);
+  b[1] = dec2bcd(t.minute);
+  b[2] = dec2bcd(t.hour);
+  b[3] = weekdayIso(t.year, t.month, t.day);
+  b[4] = dec2bcd(t.day);
+  b[5] = dec2bcd(t.month);
+  b[6] = dec2bcd(t.year % 100);
+  if (!dsWriteRaw(0x00, b, 7)) return false;
+  uint8_t st = 0;
+  dsWriteRaw(0x0F, &st, 1);
+  return true;
+}
+
+/* ==================== 唤醒锁 ====================
+ * 计时类任务运行时持锁，表示"现在不能进深度休眠"。
+ * 当前固件没有 MCU 休眠，锁有三个用处：
+ *   1. 将来接 light sleep 时作为进入条件（只在 !wakeLockHeld() 时睡）
+ *   2. info 里可见，便于排查"为什么没睡"
+ *   3. 与息屏解耦：锁只管 MCU，不管屏幕；屏幕该黑还是黑
+ */
+#define WL_STOPWATCH  0x01u
+#define WL_TIMER      0x02u
+
+static void wakeLockAcquire(uint32_t bit, const char *why) {
+  if (gWakeLocks & bit) return;
+  gWakeLocks |= bit;
+  logf("[锁] +%s -> 0x%02X\r\n", why, (unsigned)gWakeLocks);
+}
+static void wakeLockRelease(uint32_t bit, const char *why) {
+  if (!(gWakeLocks & bit)) return;
+  gWakeLocks &= ~bit;
+  logf("[锁] -%s -> 0x%02X\r\n", why, (unsigned)gWakeLocks);
+}
+static bool wakeLockHeld() { return gWakeLocks != 0; }
+
+/* ==================== 按键事件 ==================== */
+struct KeyEvt { bool shortPress; bool longPress; uint16_t repeat; };
+static KeyEvt  gEvt[KEY_N];
+static bool    gKeyPrev[KEY_N];
+static bool    gKeyStable[KEY_N];
+static uint32_t gKeyT[KEY_N], gKeyDownAt[KEY_N], gKeyRepeatAt[KEY_N];
+static bool    gKeyLongFired[KEY_N];
+
+static void keysInit() {
+  for (int i = 0; i < KEY_N; i++) {
+    pinMode(KEY_PIN[i], INPUT_PULLUP);
+    gKeyPrev[i] = gKeyStable[i] = (digitalRead(KEY_PIN[i]) == LOW);
+    gKeyT[i] = millis();
+    gKeyLongFired[i] = false;
+  }
+}
+static void clearEvents() {
+  for (int i = 0; i < KEY_N; i++) { gEvt[i].shortPress = false; gEvt[i].longPress = false; gEvt[i].repeat = 0; }
+}
+static void keysPoll() {
+  uint32_t now = millis();
+  for (int i = 0; i < KEY_N; i++) {
+    bool raw = (digitalRead(KEY_PIN[i]) == LOW);
+    if (raw != gKeyPrev[i]) { gKeyPrev[i] = raw; gKeyT[i] = now; continue; }
+    if (now - gKeyT[i] < DEBOUNCE_MS) continue;
+    if (raw != gKeyStable[i]) {
+      gKeyStable[i] = raw;
+      if (raw) { gKeyDownAt[i] = now; gKeyLongFired[i] = false; }
+      else     { if (!gKeyLongFired[i]) gEvt[i].shortPress = true; gKeyLongFired[i] = false; }
+    }
+    if (gKeyStable[i]) {
+      if (!gKeyLongFired[i] && now - gKeyDownAt[i] >= LONG_MS) {
+        gKeyLongFired[i] = true; gEvt[i].longPress = true; gKeyRepeatAt[i] = now;
+      } else if (gKeyLongFired[i] && now - gKeyRepeatAt[i] >= REPEAT_MS) {
+        gKeyRepeatAt[i] = now; gEvt[i].repeat++;
+      }
+    }
+  }
+}
+
+/* ==================== 计时器（后台常驻） ==================== */
+static uint32_t gSwAccum = 0, gSwStart = 0;
+static bool     gSwRun = false;
+static uint32_t gTdTotal = 0, gTdStart = 0;
+static bool     gTdRun = false;
+
+static uint32_t swElapsed() { return gSwAccum + (gSwRun ? (millis() - gSwStart) : 0); }
+static uint32_t tdRemain() {
+  if (!gTdRun) return gTdTotal;
+  uint32_t used = millis() - gTdStart;
+  return (used >= gTdTotal) ? 0 : (gTdTotal - used);
+}
 static void swToggle() {
   if (gSwRun) { gSwAccum += millis() - gSwStart; gSwRun = false; wakeLockRelease(WL_STOPWATCH, "正计时"); }
   else        { gSwStart = millis(); gSwRun = true;  wakeLockAcquire(WL_STOPWATCH, "正计时"); }
