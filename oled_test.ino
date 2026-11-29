@@ -2022,6 +2022,7 @@ void loop() {
   if (Serial) cmdPoll(Serial);
   btPoll();
   wifiApPoll();
+  webcfgPoll();          /* WebServer 轮询，少调一次就卡住不响应 */
 
   uint32_t now = millis();
 

@@ -386,6 +386,12 @@ void webcfgBegin() {
   appLog("[web] http://%s  密码 %s\r\n", webcfgIp(), gPass);
 }
 
+/* 主循环必须持续调用：WebServer 是轮询式的，不调 handleClient
+ * 就只完成 TCP 握手、永远不回响应 —— 表现就是浏览器/curl 一直转圈。 */
+void webcfgPoll() {
+  if (gOn && gSrv) gSrv->handleClient();
+}
+
 void webcfgEnd() {
   if (gOn) {
     if (gSrv) { gSrv->stop(); delete gSrv; gSrv = nullptr; }
