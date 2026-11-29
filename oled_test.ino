@@ -28,6 +28,7 @@
 #include "src/timetable.h"
 #include "src/reader.h"
 #include "src/wifiap.h"
+#include "src/webcfg.h"
 #include <time.h>
 #include <Preferences.h>
 
@@ -804,7 +805,7 @@ static void tdStopClear() { gTdRun = false; gTdTotal = 0; wakeLockRelease(WL_TIM
 /* ==================== 界面状态 ==================== */
 enum AppId {
   APP_HOME = 0, APP_PRECISE, APP_STOPWATCH, APP_TIMER, APP_SCHEDULE,  /* 菜单可见 */
-  APP_READER, APP_BTCONF, APP_SELFTEST,                              /* 隐藏，靠 ID 进 */
+  APP_READER, APP_BTCONF, APP_SELFTEST, APP_WIFICONF,                /* 隐藏，靠 ID 进 */
   APP_COUNT
 };
 #define MENU_COUNT 5          /* 菜单只列前 5 项 */
@@ -818,7 +819,7 @@ enum Screen { SCR_APP, SCR_MENU, SCR_ID };
 
 static const char *APP_NAME[APP_COUNT] = {
   "主页", "精确时钟", "正计时", "倒计时", "课表",
-  "阅读器", "蓝牙配置", "自检"
+  "阅读器", "蓝牙配置", "自检", "网页配置"
 };
 
 static int      gApp = APP_HOME;
@@ -1247,6 +1248,7 @@ static int idToAppRaw(const char *bits, int len) {
     case 5: return APP_BTCONF;
     case 6: return APP_SELFTEST;      /* 110 */
     case 7: return APP_SCHEDULE;
+    case 8: return APP_WIFICONF;      /* 1000 */
     default: return -1;
   }
 }
@@ -1263,6 +1265,21 @@ static int idToApp(const char *bits, int len) {
 static int idToHiddenApp(const char *bits, int len) {
   int id = idToAppRaw(bits, len);
   return (id >= 0 && appHidden(id)) ? id : -1;
+}
+
+/* 网页配置页：显示 SSID / 密码 / IP / 客户端数。
+ * 和蓝牙配置互斥：进这个页面会先关蓝牙，退出时关 AP。 */
+static void drawWifiConf() {
+  if (!webcfgOn()) { drawLoading("网页配置", "启动热点", gAnimTick); return; }
+  clearBuf();
+  drawTitleBar("网页配置");
+  char b[32];
+  snprintf(b, sizeof(b), "%s", webcfgSsid());
+  drawCenter(18, b);
+  snprintf(b, sizeof(b), "%s", webcfgPass());
+  drawCenterScaled(32, b, 1);
+  snprintf(b, sizeof(b), "%s %d台", webcfgIp(), webcfgClients());
+  drawCenter(52, b);
 }
 
 /* ---------------- 自检（隐藏应用，编号 110） ----------------
@@ -1534,6 +1551,7 @@ static void drawToast() {
 /* ==================== 导航 ==================== */
 static void goHome() {
   if (gApp == APP_BTCONF) btEnd();          /* 离开蓝牙页立即关服务 */
+  if (gApp == APP_WIFICONF) webcfgEnd();    /* 离开网页页关 AP */
   if (gApp == APP_READER) rdSaveProgress(); /* 离开阅读器先记下读到的位置 */
   if (gApp != APP_HOME) {
     if (appHidden(gApp)) {
@@ -1566,6 +1584,7 @@ static void enterApp(int id) {
   if (id == APP_BTCONF) btBegin();          /* 进页面异步启动蓝牙 */
   if (id == APP_READER) { gRdView = 0; gRdSel = 0; rdScan(); }  /* 先进书目 */
   if (id == APP_SELFTEST) gSelfPage = 0;
+  if (id == APP_WIFICONF) { btEnd(); webcfgBegin(); }     /* 射频只有一套，先关蓝牙 */
   if (id == APP_SCHEDULE) {                 /* 进课表就落在当前这节上 */
     gSchDay = 0;
     gSchSel = 0;
@@ -1745,6 +1764,11 @@ static void handleKeys() {
       if (starS) goHome();
       break;
 
+    case APP_WIFICONF:
+      /* 短按 *：换一组 SSID/密码并重启热点 */
+      if (starS) { webcfgEnd(); webcfgBegin(); }
+      break;
+
     case APP_BTCONF:
       /* 短按 * 清配对并重启服务（长按 * 是全局回主页） */
       if (starS) { btClearBonds(); appToast("已清除配对", 1800); }
@@ -1789,6 +1813,9 @@ static void printInfo() {
   logf("字库    : %s\r\n", gFontOk ? "已 mmap" : "未加载");
   logf("WiFi    : %s%s\r\n", wifiApOn() ? "AP " : "关",
        wifiApOn() ? wifiApIp() : "");
+  if (webcfgOn())
+    logf("网页配置: http://%s  密码 %s  客户端 %d\r\n",
+         webcfgIp(), webcfgPass(), webcfgClients());
   if (gFontOk)
     logf("字库读取: tierB 解压 %u 次，失败 %u，缺字 %u\r\n",
          (unsigned)gFontBlkLoads, (unsigned)gFontBlkFail, (unsigned)gFontMiss);
@@ -2076,6 +2103,7 @@ void loop() {
           case APP_READER:    drawReader(); break;
           case APP_BTCONF:    drawBtConf(); break;
           case APP_SELFTEST:  drawSelfTest(); break;
+          case APP_WIFICONF:  drawWifiConf(); break;
         }
       }
       drawToast();
