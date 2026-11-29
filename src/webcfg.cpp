@@ -217,10 +217,10 @@ static void apiTtSet() {
   }
   int n = ttLoadJson(body.c_str(), body.length());
   if (n < 0) { jsonOk(false, "JSON 解析失败或格式不对"); return; }
-  JsonDocument d;
-  d["ok"] = true;
-  d["count"] = n;
-  jsonDoc(d);
+  JsonDocument d2;
+  d2["ok"] = true;
+  d2["count"] = n;
+  jsonDoc(d2);
 }
 
 static void apiTtClear() { ttClear(); jsonOk(true, "课表已清空"); }
