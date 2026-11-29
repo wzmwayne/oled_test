@@ -49,6 +49,15 @@ void  ttClear();
  * 用途：单双周按 ISO 周数判定，学校口径若整体反相，开学第一周点一下即可对齐。 */
 int   ttFlipParity();
 
+/* ---- 网络课表 ----
+ * /tt.json 里如果是 {"url":"http://..."} 就是"指针课表"：课程本体存 /tt_net.json，
+ * 开机连上 WiFi 后自动拉一次，课表页长按 # 也能手动更新。
+ * 换回普通课表（ttSetRemote("")）时会恢复切换前备份的 /tt_local.json。 */
+bool        ttIsRemote();
+const char *ttRemoteUrl();
+bool        ttSetRemote(const char *url);
+int         ttLoadFile(const char *path);        /* 从文件整表替换（下载后提交） */
+
 /* 单双周：按 ISO 周数奇偶判定（奇数周=单周） */
 bool  ttIsOddWeek();
 bool  ttMatches(const TtCourse *c);               /* 该课本周是否要上 */

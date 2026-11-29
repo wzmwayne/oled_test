@@ -124,8 +124,7 @@ void ttBegin() {
   if (ttReadPointer(url, sizeof(url))) {
     snprintf(gRemote, sizeof(gRemote), "%s", url);
     ttLoadFrom(ttStore());          /* 课程本体在缓存文件里，没有就先空着 */
-    appLog("[tt] remote %s n%d
-", gRemote, gTtN);
+    appLog("[tt] remote %s n%d\n", gRemote, gTtN);
     return;
   }
   ttLoadFrom("/tt.json");

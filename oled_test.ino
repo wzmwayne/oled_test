@@ -1869,8 +1869,7 @@ static void handleKeys() {
             int r = netFetchToFile(ttRemoteUrl(), "/tt_net.tmp");
             int n = (r > 0) ? ttLoadFile("/tt_net.tmp") : -1;
             LittleFS.remove("/tt_net.tmp");
-            appLog("[tt] manual %d -> %d
-", r, n);
+            appLog("[tt] manual %d -> %d\n", r, n);
             appToast(n > 0 ? "课表已更新" : "更新失败", 1500);
           }
         } else { gSchDay = 0; gSchSel = 0; schFocusNow(); }
