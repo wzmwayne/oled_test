@@ -1498,8 +1498,13 @@ static int     gWfInfoSel = 0;
 static int     gWfInfoIdx = -1;
 static char    gWfNewSsid[WF_SSID_MAX + 1] = "";
 
+/* 列表尾部两个固定项：立即校时、添加 WiFi */
+static int wfRowCount() { return wifiStaCount() + 2; }
+
 static void itemWfSaved(int i, char *buf, size_t n, char *rt, size_t rn) {
-  if (i >= wifiStaCount()) { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
+  int c = wifiStaCount();
+  if (i == c)      { snprintf(buf, n, "立即校时");   rt[0] = 0; return; }
+  if (i > c)       { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
   snprintf(buf, n, "%s", wifiStaSsid(i));
   bool cur = wifiStaConnected() && !strcmp(wifiStaSsid(i), wifiStaCurSsid());
   snprintf(rt, rn, "%s", cur ? "已连" : "");
@@ -1519,7 +1524,7 @@ static void itemWfAct(int i, char *buf, size_t n, char *rt, size_t rn) {
 }
 
 static void drawWifiList() {
-  int n = wifiStaCount() + 1;
+  int n = wfRowCount();
   if (gWfSel >= n) gWfSel = n - 1;
   if (gWfSel < 0)  gWfSel = 0;
   char st[12];
@@ -1572,6 +1577,17 @@ static void wfAskPass(int savedIdx) {
   gApp = APP_TEXTIN;
 }
 
+/* 手动 NTP：先画"校时中"再发（DNS+等包最多 3 秒），成功后写 RTC 并重画 */
+static void wfSyncNow() {
+  if (!wifiStaConnected()) { appToast("先连 WiFi", 1500); return; }
+  clearBuf();
+  drawLoading("WiFi", "校时中", 0);
+  flushDiff();
+  bool ok = wifiTimeSync();
+  appLog("[ntp] manual %s\n", ok ? "ok" : "fail");
+  appToast(ok ? "校时成功" : "校时失败", 1600);
+}
+
 static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
                   bool hashS, bool hashL, bool starS) {
   if (starS) {
@@ -1582,10 +1598,14 @@ static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
   }
 
   if (gWfView == WF_LIST) {
-    int n = wifiStaCount() + 1;
+    int n = wfRowCount();
     if (zeroS || zeroR) { gWfSel = (gWfSel + n - 1) % n; return; }
     if (oneS  || oneR)  { gWfSel = (gWfSel + 1) % n; return; }
-    if (gWfSel >= wifiStaCount()) {                 /* "添加 WiFi" */
+    if (gWfSel == wifiStaCount()) {                 /* 立即校时 */
+      if (hashS) wfSyncNow();
+      return;
+    }
+    if (gWfSel > wifiStaCount()) {                  /* 添加 WiFi */
       if (hashS) { wfScanNow(); gWfView = WF_SCAN; }
       return;
     }
@@ -2044,7 +2064,7 @@ static void handleCmd(char *cmd) {
   if (!strcasecmp(cmd, "info")) printInfo();
   else if (!strcasecmp(cmd, "help") || !strcmp(cmd, "?")) {
     logf("help: info|light on/off|contrast 1-5|settime Y-M-D H:M:S|"
-         "verbose|wifi|ls\n");
+         "ntp|verbose|wifi|ls\n");
   }
   else if (!strcasecmp(cmd, "light") && args) {
     if (!strcasecmp(args, "on")) screenWake(); else screenOff();
@@ -2056,6 +2076,11 @@ static void handleCmd(char *cmd) {
       logf("[cmd] %s\n", dsWriteTimeRaw(t) ? "写入成功" : "写入失败");
       rtcTick();
     } else logf("[cmd] settime Y-M-D H:M:S\n");
+  }
+  else if (!strcasecmp(cmd, "ntp")) {
+    /* 和 WiFi 应用里"立即校时"一样：连上才能发 SNTP */
+    if (!wifiStaConnected()) logf("[ntp] no wifi\n");
+    else logf("[ntp] %s\n", wifiTimeSync() ? "ok" : "fail");
   }
   else if (!strcasecmp(cmd, "contrast") && args) {
     int v = (int)strtol(args, NULL, 0);

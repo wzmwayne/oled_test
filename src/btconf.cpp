@@ -606,6 +606,15 @@ static void handleJson(const char *in, size_t len) {
     resp["msg"] = "课表已清空";
     resp["params"]["count"] = 0;
 
+  } else if (!strcmp(action, "ntp")) {
+    /* 手动校时：要求 STA 已连（BLE 和 WiFi 共存时也能发，只是慢一点） */
+    if (!wifiStaConnected()) { resp["ok"] = false; resp["msg"] = "没连 WiFi"; }
+    else {
+      bool ok = wifiTimeSync();
+      resp["ok"] = ok;
+      resp["msg"] = ok ? "校时成功" : "校时失败";
+    }
+
   } else if (!strcmp(action, "listwifi")) {
     JsonArray arr = resp["params"]["saved"].to<JsonArray>();
     for (int i = 0; i < wifiStaCount(); i++) arr.add(wifiStaSsid(i));
