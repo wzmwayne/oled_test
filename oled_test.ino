@@ -68,6 +68,23 @@ static int gTzHour = 8;
 #define BR_STEP      2
 #define BR_REG_SAVE_MIN 10  /* 寄存器值低于这个数只在本次运行生效，不写 flash */
 
+/* gamma 2.2 查表：0..100 档 -> 寄存器比例 0..1（放大 1000 倍取整）。
+ * 用表代替 pow()：省掉 libm 的 pow 实现（约 4.5KB flash），
+ * 也避免在中断/绘制路径里做浮点。 */
+static const uint16_t gGammaTab[BR_LEVELS + 1] = {
+     0,    0,    0,    0,    1,    1,    2,    3,    4,    5,
+     6,    8,    9,   11,   13,   15,   18,   20,   23,   26,
+    29,   32,   36,   39,   43,   47,   52,   56,   61,   66,
+    71,   76,   82,   87,   93,   99,  106,  112,  119,  126,
+   133,  141,  148,  156,  164,  173,  181,  190,  199,  208,
+   218,  227,  237,  247,  258,  268,  279,  290,  302,  313,
+   325,  337,  349,  362,  375,  388,  401,  414,  428,  442,
+   456,  471,  485,  500,  516,  531,  547,  563,  579,  595,
+   612,  629,  646,  664,  681,  699,  718,  736,  755,  774,
+   793,  813,  832,  852,  873,  893,  914,  935,  957,  978,
+  1000,
+};
+
 static int      gBright       = 72;   /* 用户档位（不是寄存器值） */
 static bool     gContrastDirty = false;
 static uint32_t gContrastSaveAt = 0;
@@ -545,7 +562,9 @@ static void drawLoading(const char *title, const char *msg, uint16_t tick) {
 static uint8_t brightToReg(int lv) {
   if (lv <= 0) return 1;
   if (lv > BR_LEVELS) lv = BR_LEVELS;
-  int v = (int)(255.0 * pow((double)lv / (double)BR_LEVELS, 2.2) + 0.5);
+  if (lv <= 0)   return 0;
+  if (lv >= BR_LEVELS) return 255;
+  int v = (255 * gGammaTab[lv] + 500) / 1000;
   if (v < 1) v = 1;
   if (v > 255) v = 255;
   return (uint8_t)v;
@@ -555,7 +574,14 @@ static uint8_t brightToReg(int lv) {
 static int regToBright(int reg) {
   if (reg <= 0) return 0;
   if (reg > 255) reg = 255;
-  int lv = (int)(BR_LEVELS * pow((double)reg / 255.0, 1.0 / 2.2) + 0.5);
+  /* 反查：从表里找最接近的档位（代替 pow(reg/255, 1/2.2)） */
+  int best = 0, bd = 9999;
+  for (int i = 0; i <= BR_LEVELS; i++) {
+    int d2 = (255 * gGammaTab[i] + 500) / 1000 - (int)reg;
+    if (d2 < 0) d2 = -d2;
+    if (d2 < bd) { bd = d2; best = i; if (!d2) break; }
+  }
+  int lv = best;
   if (lv < 0) lv = 0;
   if (lv > BR_LEVELS) lv = BR_LEVELS;
   return lv;
@@ -1834,6 +1860,41 @@ static void printInfo() {
   logf("==============================\r\n\r\n");
 }
 
+/* 解析 "YYYY-MM-DD HH:MM:SS"。手写而不用 sscanf：
+ * sscanf 会把整个 vfscanf 家族（约 8KB flash）拉进固件。 */
+static bool parseDateTime(const char *s, int *y, int *mo, int *d,
+                          int *hh, int *mi, int *ss) {
+  int v[6], n = 0;
+  const char *p = s;
+  while (n < 6) {
+    while (*p == ' ' || *p == '-' || *p == ':' || *p == '/') p++;
+    if (*p < '0' || *p > '9') break;
+    int acc = 0;
+    while (*p >= '0' && *p <= '9') { acc = acc * 10 + (*p - '0'); p++; }
+    v[n++] = acc;
+  }
+  if (n != 6) return false;
+  *y = v[0]; *mo = v[1]; *d = v[2]; *hh = v[3]; *mi = v[4]; *ss = v[5];
+  return true;
+}
+
+/* 解析 __DATE__("Nov 17 2026") 与 __TIME__("22:58:00")，同样避开 sscanf */
+static bool parseBuildDate(int *y, int *mo, int *d, int *hh, int *mi, int *ss) {
+  static const char *mon = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char *dt = __DATE__;
+  const char *tm = __TIME__;
+  char mb[4] = { dt[0], dt[1], dt[2], 0 };
+  const char *hit = strstr(mon, mb);
+  if (!hit) return false;
+  *mo = (int)((hit - mon) / 3) + 1;
+  *d  = atoi(dt + 4);
+  *y  = atoi(dt + 7);
+  *hh = atoi(tm);
+  *mi = atoi(tm + 3);
+  *ss = atoi(tm + 6);
+  return true;
+}
+
 static void handleCmd(char *cmd) {
   while (*cmd == ' ') cmd++;
   char *sp = strchr(cmd, ' ');
@@ -1861,7 +1922,7 @@ static void handleCmd(char *cmd) {
   }
   else if (!strcasecmp(cmd, "settime") && args) {
     int y, mo, d, hh, mi, ss;
-    if (sscanf(args, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mi, &ss) == 6) {
+    if (parseDateTime(args, &y, &mo, &d, &hh, &mi, &ss)) {
       RtcTime t; t.year = y; t.month = mo; t.day = d; t.hour = hh; t.minute = mi; t.second = ss;
       logf("[命令] %s\r\n", dsWriteTimeRaw(t) ? "写入成功" : "写入失败");
       rtcTick();
@@ -1980,12 +2041,10 @@ void setup() {
   if (gRtcOk) {
     logf("[时钟] DS3231 在线 0x%02X\r\n", st);
     if (st & 0x80) {
-      static const char *mon[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
-      RtcTime t = {0}; char mb[4] = {0}; int d = 0, y = 0, hh = 0, mi = 0, ss = 0;
-      if (sscanf(__DATE__, "%3s %d %d", mb, &d, &y) == 3 &&
-          sscanf(__TIME__, "%d:%d:%d", &hh, &mi, &ss) == 3) {
-        for (int i = 0; i < 12; i++) if (!strcmp(mb, mon[i])) { t.month = i + 1; break; }
-        t.year = y; t.day = d; t.hour = hh; t.minute = mi; t.second = ss;
+      RtcTime t = {0};
+      int y = 0, mo = 1, d = 1, hh = 0, mi = 0, ss = 0;
+      if (parseBuildDate(&y, &mo, &d, &hh, &mi, &ss)) {
+        t.year = y; t.month = mo; t.day = d; t.hour = hh; t.minute = mi; t.second = ss;
         dsWriteTimeRaw(t);
         logf("[时钟] OSF 置位，已用编译时间初始化\r\n");
       }
