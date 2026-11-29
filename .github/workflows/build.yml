@@ -78,6 +78,15 @@ jobs:
             --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" .
           ccache -s
 
+      - name: Size report
+        run: |
+          NM=$(find ~/.arduino15/packages/esp32/tools -name 'riscv32-esp-elf-nm' | head -1)
+          ELF=.build/oled_test.ino.elf
+          echo "== 最大的 30 个符号 =="
+          "$NM" --size-sort -S --defined-only "$ELF" | tail -30
+          echo "== 各目标文件贡献（前 25） =="
+          "$NM" -A -S --defined-only "$ELF" | awk '{s[$1]+=strtonum("0x"$3)} END{for(k in s) printf "%8d %s\n", s[k], k}' | sort -rn | head -25
+
       - name: Merge font into full image
         run: |
           ESTOOL=$(find ~/.arduino15/packages/esp32/tools/esptool_py -type f -name esptool | head -1)
