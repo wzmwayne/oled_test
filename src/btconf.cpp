@@ -6,6 +6,7 @@
  * FreeRTOS 任务里做，主循环照常刷"启动服务"加载动画。
  */
 #include "btconf.h"
+#include "wifista.h"
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <ArduinoJson.h>
@@ -604,6 +605,34 @@ static void handleJson(const char *in, size_t len) {
     resp["ok"]  = true;
     resp["msg"] = "课表已清空";
     resp["params"]["count"] = 0;
+
+  } else if (!strcmp(action, "listwifi")) {
+    JsonArray arr = resp["params"]["saved"].to<JsonArray>();
+    for (int i = 0; i < wifiStaCount(); i++) arr.add(wifiStaSsid(i));
+    resp["ok"] = true;
+    resp["params"]["cur"] = wifiStaCurSsid();
+    resp["params"]["ip"]  = wifiStaIp();
+    resp["params"]["up"]  = wifiStaConnected();
+
+  } else if (!strcmp(action, "setwifi")) {
+    /* 默认只存不连：手机连着蓝牙时射频同时在跑 BLE 和 WiFi 会互相抢，
+     * 存下来等下次开机/进 WiFi 应用再连。params.connect=1 可以立刻连。 */
+    const char *s = params["ssid"] | "";
+    const char *p = params["pass"] | "";
+    bool conn = (params["connect"] | 0) != 0;
+    if (!wifiStaAdd(s, p, conn)) {
+      resp["ok"] = false;
+      resp["msg"] = "保存失败（SSID 空或已存满 4 个）";
+    } else {
+      resp["ok"] = true;
+      resp["msg"] = conn ? "已保存并连接" : "已保存";
+      resp["params"]["count"] = wifiStaCount();
+    }
+
+  } else if (!strcmp(action, "delwifi")) {
+    int i = wifiStaFind(params["ssid"] | "");
+    if (i < 0) { resp["ok"] = false; resp["msg"] = "没有这个网络"; }
+    else { wifiStaDel(i); resp["ok"] = true; resp["msg"] = "已删除"; }
 
   } else if (!strcmp(action, "unpair")) {
     NimBLEDevice::deleteAllBonds();

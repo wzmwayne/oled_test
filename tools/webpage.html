@@ -8,6 +8,14 @@
 <div class=row><button onclick=info()>刷新</button> <label><input type=checkbox id=auto checked> 每 2 秒自动刷新</label></div>
 </section>
 
+<section><h2>WiFi <span id=wfic class=k></span></h2>
+<div class=row><span class=k>状态</span> <span id=wfst>-</span></div>
+<div class=row><input id=wssid size=12 placeholder=SSID> <input id=wpas size=12 placeholder=密码(可空)> <button onclick=wfAdd()>保存</button></div>
+<table id=wf><tr><th>已保存网络</th><th></th></tr></table>
+<div class=row id=wfMsg></div>
+<div class=row class=k>热点模式下只存不连，重启或进 WiFi 应用后才连</div>
+</section>
+
 <section><h2>时间</h2>
 <table>
 <tr><td class=k>设备本地时间</td><td class=v id=devtime>-</td></tr>
@@ -24,6 +32,7 @@
 <button onclick=ttFlip()>单双周互换</button>
 <button onclick=ttClear()>清空</button></div>
 <div class=row><textarea id=tt rows=8 style='width:100%'></textarea></div>
+<div class=row><input id=tturl size=32 placeholder="网络课表链接 http://…/tt.json"> <button onclick=ttRemote()>设为网络课表</button></div>
 <div class=row id=ttMsg></div>
 </section>
 
@@ -59,6 +68,8 @@ function info(){
     h+=row('存储',d.fsfree+'KB 可用 / '+d.fstotal+'KB');
     h+=row('课表',d.tt+' 条 · 时区 UTC'+(d.tz>=0?'+':'')+d.tz);
     h+=row('蓝牙',d.bt?'已连接':'未启用');
+    h+=row('WiFi',d.wifi?('已连 '+esc(d.wifis)+' '+d.wip):'未连接');
+    if(d.tturl)h+=row('课表源',esc(d.tturl));
     h+=row('开机',up$(d.up));
     $('#info').innerHTML=h;
     $('#devtime').textContent=d.local;
@@ -74,7 +85,36 @@ function setTime(){
 }
 function ttLoad(){J('/api/tt').then(function(d){
   $('#tt').value=JSON.stringify({c:d.c},null,1);
-  $('#ttMsg').textContent='共 '+d.c.length+' 条'})}
+  if(d.url)$('#tturl').value=d.url;
+  $('#ttMsg').textContent='共 '+d.c.length+' 条'+(d.url?'（网络课表）':'')})}
+function ttRemote(){
+  var u=$('#tturl').value.replace(/^\s+|\s+$/g,'');
+  P('/api/tt',JSON.stringify({url:u})).then(function(d){
+    $('#ttMsg').textContent=d.ok?(u?'已设为网络课表，长按 # 可更新':'已改回本地课表'):('失败：'+d.msg);
+    if(d.ok&&u)ttLoad();info()})
+}
+function wf(){
+  J('/api/wifi').then(function(d){
+    if(!d.ok)return;
+    $('#wfst').textContent=(d.up?'已连接 ':'未连接 ')+esc(d.cur||'')+(d.up?' '+d.ip:'');
+    var h='<tr><th>已保存网络</th><th></th></tr>';
+    for(var i=0;i<d.saved.length;i++){
+      var s=d.saved[i];
+      h+='<tr><td>'+(s.cur?'&#9679; ':'')+esc(s.s)+'</td><td><button onclick="wfDel(\''+encodeURIComponent(s.s)+'\')">删除</button></td></tr>';
+    }
+    if(!d.saved.length)h+='<tr><td class=k>还没有保存的网络</td><td></td></tr>';
+    $('#wf').innerHTML=h;
+  })
+}
+function wfAdd(){
+  P('/api/wifi',JSON.stringify({ssid:$('#wssid').value,pass:$('#wpas').value})).then(function(d){
+    $('#wfMsg').textContent=d.msg||'';wf();info()})
+}
+function wfDel(s){
+  if(!confirm('删除 '+decodeURIComponent(s)+' ?'))return;
+  J('/api/wifi?ssid='+s,{method:'DELETE'}).then(function(d){
+    $('#wfMsg').textContent=d.msg||'';wf()})
+}
 function ttSave(){var v;try{v=JSON.parse($('#tt').value)}catch(e){return alert('JSON 格式不对')}
   P('/api/tt',JSON.stringify(v)).then(function(d){
     $('#ttMsg').textContent=d.ok?('已写入 '+d.count+' 条'):('失败：'+d.msg);info()})}
@@ -112,7 +152,7 @@ function up(){
     $('#bkMsg').textContent=d.ok?('已上传 '+d.name+' '+((d.size/1024)|0)+'KB'):('失败：'+d.msg);
     books(0);info()})
 }
-info();books(0);
+info();books(0);wf();
 
 function conv(){
   var s=$('#bin').value;

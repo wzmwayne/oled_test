@@ -9,6 +9,8 @@
 #include <string.h>
 #include "timetable.h"
 
+extern void appLog(const char *fmt, ...);
+
 static TtCourse gTt[TT_MAX];
 static int      gTtN = 0;
 
@@ -48,7 +50,12 @@ static int isoWeekNumber(int y, int m, int d) {
 }
 
 /* ==================== 持久化 ==================== */
-static bool ttSave() {
+/* 网络课表的指针：/tt.json 里写成 {"url":"..."}，课程本体另存 /tt_net.json。
+ * 这样"课表是不是网络拉取的"完全由文件本身决定，网页/蓝牙换文件即可切换。 */
+static char gRemote[128] = "";
+static const char *ttStore() { return gRemote[0] ? "/tt_net.json" : "/tt.json"; }
+
+static bool ttSaveTo(const char *path) {
   JsonDocument doc;
   JsonArray arr = doc["c"].to<JsonArray>();
   for (int i = 0; i < gTtN; i++) {
@@ -60,23 +67,18 @@ static bool ttSave() {
     o["p"] = gTt[i].parity;
     if (gTt[i].global) o["g"] = 1;
   }
-  File f = LittleFS.open("/tt.json", "w");
+  File f = LittleFS.open(path, "w");
   if (!f) return false;
   size_t n = serializeJson(doc, f);
   f.close();
   return n > 0;
 }
 
-void ttBegin() {
-  gTtN = 0;
-  if (!LittleFS.exists("/tt.json")) return;
-  File f = LittleFS.open("/tt.json", "r");
-  if (!f) return;
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, f);
-  f.close();
-  if (err) return;
+static bool ttSave() { return ttSaveTo(ttStore()); }
 
+/* 只把解析结果装进 gTt（不动盘） */
+static void ttApply(JsonDocument &doc) {
+  gTtN = 0;
   for (JsonObject o : doc["c"].as<JsonArray>()) {
     if (gTtN >= TT_MAX) break;
     TtCourse c;
@@ -91,7 +93,42 @@ void ttBegin() {
     if (c.start > c.end || c.end > 1439 || c.parity > 2) continue;   /* s==e 是事件 */
     gTt[gTtN++] = c;
   }
+}
 
+/* /tt.json 若是 {"url":"..."} 就取出地址，返回 true */
+static bool ttReadPointer(char *out, size_t n) {
+  File f = LittleFS.open("/tt.json", "r");
+  if (!f) return false;
+  JsonDocument doc;
+  bool ok = false;
+  if (!deserializeJson(doc, f)) {
+    const char *u = doc["url"] | "";
+    if (u && *u) { snprintf(out, n, "%s", u); ok = true; }
+  }
+  f.close();
+  return ok;
+}
+
+static void ttLoadFrom(const char *path) {
+  File f = LittleFS.open(path, "r");
+  if (!f) return;
+  JsonDocument doc;
+  if (!deserializeJson(doc, f)) ttApply(doc);
+  f.close();
+}
+
+void ttBegin() {
+  gTtN = 0;
+  gRemote[0] = 0;
+  char url[sizeof(gRemote)];
+  if (ttReadPointer(url, sizeof(url))) {
+    snprintf(gRemote, sizeof(gRemote), "%s", url);
+    ttLoadFrom(ttStore());          /* 课程本体在缓存文件里，没有就先空着 */
+    appLog("[tt] remote %s n%d
+", gRemote, gTtN);
+    return;
+  }
+  ttLoadFrom("/tt.json");
 }
 
 int  ttCount() { return gTtN; }
@@ -186,7 +223,57 @@ bool ttDel(int i) {
 
 void ttClear() {
   gTtN = 0;
+  if (gRemote[0]) {                 /* 清课表同时退出网络模式，别留个空指针文件 */
+    LittleFS.remove("/tt_net.json");
+    LittleFS.remove("/tt.json");
+    gRemote[0] = 0;
+    return;
+  }
   ttSave();
+}
+
+bool ttIsRemote() { return gRemote[0] != 0; }
+const char *ttRemoteUrl() { return gRemote; }
+
+bool ttSetRemote(const char *url) {
+  if (!url || !*url) {              /* 转回普通课表：优先恢复切换前备份的本地课表 */
+    gRemote[0] = 0;
+    LittleFS.remove("/tt_net.json");
+    if (LittleFS.exists("/tt_local.json")) {
+      ttLoadFrom("/tt_local.json");
+      ttSaveTo("/tt.json");
+      LittleFS.remove("/tt_local.json");
+    } else {
+      ttSaveTo("/tt.json");
+    }
+    return true;
+  }
+  if (strlen(url) >= sizeof(gRemote)) return false;
+  if (!gRemote[0]) ttSaveTo("/tt_local.json");   /* 切网络课表前先备份本地课表 */
+  File f = LittleFS.open("/tt.json", "w");
+  if (!f) return false;
+  f.print("{\"url\":\"");
+  for (const char *p = url; *p; p++) {
+    if (*p == '"' || *p == '\\') f.print('\\');
+    f.print(*p);
+  }
+  f.print("\"}");
+  f.close();
+  snprintf(gRemote, sizeof(gRemote), "%s", url);
+  LittleFS.remove("/tt_net.json");
+  gTtN = 0;
+  return true;
+}
+
+/* 下载完成后从这里提交（写盘写到 /tt_net.json 或 /tt.json） */
+int ttLoadFile(const char *path) {
+  File f = LittleFS.open(path, "r");
+  if (!f) return -1;
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, f);
+  f.close();
+  if (err) return -1;
+  return ttCommit(doc);
 }
 
 int ttFlipParity() {

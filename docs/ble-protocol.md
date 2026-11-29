@@ -54,6 +54,9 @@
 | `delcourse` | `index` | `count` |
 | `fliptt` | — | `changed` `count` |
 | `cleartt` | — | `count`(=0) |
+| `listwifi` | — | `saved:[ssid]` `cur` `ip` `up` |
+| `setwifi` | `ssid`(≤32) `pass`(≤63，可空) `connect`(默认 0=只存) | `count` |
+| `delwifi` | `ssid` | — |
 
 ## 传书（二进制通道）
 

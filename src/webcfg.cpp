@@ -20,6 +20,7 @@
 #include "timetable.h"
 #include "reader.h"
 #include "wifiap.h"
+#include "wifista.h"
 
 extern void appLog(const char *fmt, ...);
 extern bool appRtcWriteUnix(uint32_t ts);
@@ -109,6 +110,10 @@ static void apiInfo() {
   d["tt"] = ttCount();
   d["tz"] = btCfgGetTz();
   d["bt"] = btIsConnected();
+  d["wifi"] = wifiStaConnected();
+  d["wifis"] = wifiStaCurSsid();
+  d["wip"] = wifiStaIp();
+  d["tturl"] = ttIsRemote() ? ttRemoteUrl() : "";
   uint32_t ts = 0;
   if (appRtcReadUnix(&ts)) {
     d["ts"] = ts;
@@ -128,6 +133,45 @@ static void apiInfo() {
   jsonDoc(d);
 }
 
+/* ---- WiFi 已保存网络 ---- */
+static void apiWifiGet() {
+  JsonDocument d;
+  d["ok"] = true;
+  d["cur"] = wifiStaCurSsid();
+  d["ip"] = wifiStaIp();
+  d["up"] = wifiStaConnected();
+  JsonArray arr = d["saved"].to<JsonArray>();
+  for (int i = 0; i < wifiStaCount(); i++) {
+    JsonObject o = arr.add<JsonObject>();
+    o["s"] = wifiStaSsid(i);
+    o["cur"] = (wifiStaConnected() && !strcmp(wifiStaSsid(i), wifiStaCurSsid())) ? 1 : 0;
+  }
+  jsonDoc(d);
+}
+
+static void apiWifiSet() {
+  JsonDocument d;
+  if (deserializeJson(d, gSrv->arg("plain"))) { jsonOk(false, "JSON 解析失败"); return; }
+  const char *s = d["ssid"] | "";
+  const char *p = d["pass"] | "";
+  /* AP 模式下射频归热点用，这里只存不连，下次开机或进 WiFi 应用才连 */
+  if (!wifiStaAdd(s, p, false)) { jsonOk(false, "保存失败（SSID 空或已存满 4 个）"); return; }
+  jsonOk(true, "已保存，重启或进 WiFi 应用后连接");
+}
+
+static void apiWifiDel() {
+  int i = wifiStaFind(gSrv->arg("ssid").c_str());
+  if (i < 0) { jsonOk(false, "没有这个网络"); return; }
+  wifiStaDel(i);
+  jsonOk(true, "已删除");
+}
+
+static void apiNtp() {
+  if (!wifiStaConnected()) { jsonOk(false, "没有连上 WiFi"); return; }
+  bool ok = wifiTimeSync();
+  jsonOk(ok, ok ? "校时成功" : "校时失败");
+}
+
 static void apiSetTime() {
   JsonDocument d;
   if (deserializeJson(d, gSrv->arg("plain"))) { jsonOk(false, "JSON 解析失败"); return; }
@@ -142,6 +186,7 @@ static void apiSetTime() {
 
 static void apiTtGet() {
   JsonDocument d;
+  if (ttIsRemote()) d["url"] = ttRemoteUrl();
   JsonArray arr = d["c"].to<JsonArray>();
   for (int i = 0; i < ttCount(); i++) {
     const TtCourse *c = ttGet(i);
@@ -159,6 +204,17 @@ static void apiTtGet() {
 
 static void apiTtSet() {
   String body = gSrv->arg("plain");
+  JsonDocument d;
+  if (!deserializeJson(d, body) && d["c"].isNull()) {
+    /* {"url":"http://..."} -> 网络课表；url 为空 -> 改回本地课表 */
+    if (!ttSetRemote(d["url"] | "")) { jsonOk(false, "链接不合法"); return; }
+    JsonDocument r;
+    r["ok"] = true;
+    r["remote"] = ttIsRemote();
+    r["count"] = ttCount();
+    jsonDoc(r);
+    return;
+  }
   int n = ttLoadJson(body.c_str(), body.length());
   if (n < 0) { jsonOk(false, "JSON 解析失败或格式不对"); return; }
   JsonDocument d;
@@ -330,6 +386,10 @@ static void bindRoutes() {
   gSrv->on("/api/tt", HTTP_POST, apiTtSet);
   gSrv->on("/api/tt/clear", HTTP_POST, apiTtClear);
   gSrv->on("/api/tt/flip", HTTP_POST, apiTtFlip);
+  gSrv->on("/api/wifi", HTTP_GET, apiWifiGet);
+  gSrv->on("/api/wifi", HTTP_POST, apiWifiSet);
+  gSrv->on("/api/wifi", HTTP_DELETE, apiWifiDel);
+  gSrv->on("/api/ntp", HTTP_POST, apiNtp);
   gSrv->on("/api/books", HTTP_GET, apiBooks);
   gSrv->on("/api/book", HTTP_DELETE, apiBookDel);
   gSrv->on("/api/book", HTTP_POST, apiBookUploadDone, handleUpload);

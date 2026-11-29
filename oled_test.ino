@@ -29,6 +29,7 @@
 #include "src/reader.h"
 #include "src/wifiap.h"
 #include "src/webcfg.h"
+#include "src/wifista.h"
 #include <time.h>
 #include <Preferences.h>
 
@@ -768,7 +769,7 @@ static void tdStopClear() { gTdRun = false; gTdTotal = 0; wakeLockRelease(WL_TIM
 /* ==================== 界面状态 ==================== */
 enum AppId {
   APP_HOME = 0, APP_PRECISE, APP_STOPWATCH, APP_TIMER, APP_SCHEDULE,  /* 菜单可见 */
-  APP_READER, APP_BTCONF, APP_WIFICONF, APP_TEXTIN,                  /* 隐藏，靠 ID 进 */
+  APP_READER, APP_BTCONF, APP_WIFICONF, APP_TEXTIN, APP_WIFI,        /* 隐藏，靠 ID 进 */
   APP_COUNT
 };
 #define MENU_COUNT 5          /* 菜单只列前 5 项 */
@@ -782,7 +783,7 @@ enum Screen { SCR_APP, SCR_MENU, SCR_ID };
 
 static const char *APP_NAME[APP_COUNT] = {
   "主页", "精确时钟", "正计时", "倒计时", "课表",
-  "阅读器", "蓝牙配置", "网页配置", "输入法"
+  "阅读器", "蓝牙配置", "网页配置", "输入法", "WiFi"
 };
 
 static int      gApp = APP_HOME;
@@ -1212,6 +1213,7 @@ static int idToAppRaw(const char *bits, int len) {
     case 7: return APP_SCHEDULE;
     case 8: return APP_WIFICONF;      /* 1000 */
     case 9: return APP_TEXTIN;        /* 1001 */
+    case 10: return APP_WIFI;         /* 1010 */
     default: return -1;
   }
 }
@@ -1469,6 +1471,193 @@ static void drawToc() {
   uiList("目录", pct, n, gTocSel, 3, ROW1, itemToc);
 }
 
+
+/* ---------------- WiFi 应用 ----------------
+ * 列表 = 已保存的网 + 最后一条"添加 WiFi"：
+ *   #=连接选中    长按#=详情（连接/改口令/删除/返回）    * =回主页（不断线）
+ * 扫描页 = 周围所有可见 AP + 最后一条"重新扫描"：
+ *   #=已存过就直接连；没存过就进二进制输入法敲口令，存下来再连
+ * 蓝牙和网页都能预存：/wifi.json（最多 WF_MAX_SAVED 个）。
+ */
+enum { WF_LIST = 0, WF_SCAN = 1, WF_INFO = 2 };
+static uint8_t gWfView = WF_LIST;
+static int     gWfSel = 0;
+static int     gWfInfoSel = 0;
+static int     gWfInfoIdx = -1;
+static char    gWfNewSsid[WF_SSID_MAX + 1] = "";
+
+static void itemWfSaved(int i, char *buf, size_t n, char *rt, size_t rn) {
+  if (i >= wifiStaCount()) { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
+  snprintf(buf, n, "%s", wifiStaSsid(i));
+  bool cur = wifiStaConnected() && !strcmp(wifiStaSsid(i), wifiStaCurSsid());
+  snprintf(rt, rn, "%s", cur ? "已连" : "");
+}
+
+static void itemWfScan(int i, char *buf, size_t n, char *rt, size_t rn) {
+  if (i >= wifiStaScanCount()) { snprintf(buf, n, "+ 重新扫描"); rt[0] = 0; return; }
+  bool saved = wifiStaFind(wifiStaScanSsid(i)) >= 0;
+  snprintf(buf, n, "%s%s", saved ? "* " : "", wifiStaScanSsid(i));
+  snprintf(rt, rn, "%d%s", wifiStaScanRssi(i), wifiStaScanOpen(i) ? "" : " L");
+}
+
+static const char *const WF_ACT[4] = { "连接", "改口令", "删除", "返回" };
+static void itemWfAct(int i, char *buf, size_t n, char *rt, size_t rn) {
+  (void)rt; (void)rn;
+  snprintf(buf, n, "%s", (i >= 0 && i < 4) ? WF_ACT[i] : "");
+}
+
+static void drawWifiList() {
+  int n = wifiStaCount() + 1;
+  if (gWfSel >= n) gWfSel = n - 1;
+  if (gWfSel < 0)  gWfSel = 0;
+  char st[12];
+  wifiStaStateText(st, sizeof(st));
+  uiList("WiFi", st, n, gWfSel, 3, ROW1, itemWfSaved);
+}
+
+static void drawWifiScan() {
+  int n = wifiStaScanCount() + 1;
+  if (gWfSel >= n) gWfSel = n - 1;
+  if (gWfSel < 0)  gWfSel = 0;
+  char rt[12];
+  snprintf(rt, sizeof(rt), "%d", wifiStaScanCount());
+  uiList("选择网络", rt, n, gWfSel, 3, ROW1, itemWfScan);
+}
+
+static void drawWifiInfo() {
+  char st[12], t[32];
+  wifiStaStateText(st, sizeof(st));
+  if (gWfInfoIdx >= 0 && gWfInfoIdx < wifiStaCount())
+    fitText(t, sizeof(t), wifiStaSsid(gWfInfoIdx), 70);
+  else
+    t[0] = 0;
+  uiList(t, st, 4, gWfInfoSel, 3, ROW1, itemWfAct);
+}
+
+/* 扫描会阻塞 1~2 秒：先把"扫描中"打到屏上，再去扫 */
+static void wfScanNow() {
+  clearBuf();
+  drawLoading("WiFi", "扫描中", 0);
+  flushDiff();
+  wifiStaScan();
+  gWfSel = 0;
+}
+
+/* 输入法回调：拿到口令 -> 保存 -> 连接 */
+static void wfPassDone(const char *pass) {
+  gWfView = WF_LIST;
+  if (wifiStaAdd(gWfNewSsid, pass, true)) {
+    gWfSel = wifiStaFind(gWfNewSsid);
+    appToast(wifiStaConnecting() ? "已保存，连接中" : "已保存", 1200);
+  } else {
+    appToast("保存失败：已存满 4 个", 1800);
+  }
+}
+
+static void wfAskPass(int savedIdx) {
+  snprintf(gWfNewSsid, sizeof(gWfNewSsid), "%s", wifiStaSsid(savedIdx));
+  tiBegin(2, wifiStaPass(savedIdx), wfPassDone, APP_WIFI);
+  gApp = APP_TEXTIN;
+}
+
+static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
+                  bool hashS, bool hashL, bool starS) {
+  if (starS) {
+    if (gWfView == WF_LIST) { goHome(); return; }   /* 回主页但不断线 */
+    gWfView = WF_LIST;
+    gWfSel = 0;
+    return;
+  }
+
+  if (gWfView == WF_LIST) {
+    int n = wifiStaCount() + 1;
+    if (zeroS || zeroR) { gWfSel = (gWfSel + n - 1) % n; return; }
+    if (oneS  || oneR)  { gWfSel = (gWfSel + 1) % n; return; }
+    if (gWfSel >= wifiStaCount()) {                 /* "添加 WiFi" */
+      if (hashS) { wfScanNow(); gWfView = WF_SCAN; }
+      return;
+    }
+    if (hashL) {
+      gWfInfoIdx = gWfSel;
+      gWfInfoSel = 0;
+      gWfView = WF_INFO;
+      return;
+    }
+    if (hashS) {
+      if (wifiStaConnectIndex(gWfSel) == 0) appToast("连接中…", 1200);
+      else appToast("射频被网页配置占用", 1800);
+    }
+    return;
+  }
+
+  if (gWfView == WF_SCAN) {
+    int n = wifiStaScanCount() + 1;
+    if (zeroS || zeroR) { gWfSel = (gWfSel + n - 1) % n; return; }
+    if (oneS  || oneR)  { gWfSel = (gWfSel + 1) % n; return; }
+    if (!hashS) return;
+    if (gWfSel >= wifiStaScanCount()) { wfScanNow(); return; }
+    const char *ss = wifiStaScanSsid(gWfSel);
+    int idx = wifiStaFind(ss);
+    if (idx >= 0) {
+      if (wifiStaConnectIndex(idx) == 0) appToast("连接中…", 1200);
+      gWfView = WF_LIST;
+      gWfSel = idx;
+      return;
+    }
+    if (wifiStaScanOpen(gWfSel)) {                  /* 开放网络不用问口令 */
+      if (wifiStaAdd(ss, "", true)) { gWfSel = wifiStaFind(ss); gWfView = WF_LIST; appToast("已保存并连接", 1200); }
+      else appToast("保存失败：已存满 4 个", 1800);
+      return;
+    }
+    snprintf(gWfNewSsid, sizeof(gWfNewSsid), "%s", ss);
+    tiBegin(2, "", wfPassDone, APP_WIFI);
+    gApp = APP_TEXTIN;
+    return;
+  }
+
+  /* WF_INFO：连接 / 改口令 / 删除 / 返回 */
+  if (zeroS || zeroR) { gWfInfoSel = (gWfInfoSel + 3) % 4; return; }
+  if (oneS  || oneR)  { gWfInfoSel = (gWfInfoSel + 1) % 4; return; }
+  if (!hashS) return;
+  int i = gWfInfoIdx;
+  if (i < 0 || i >= wifiStaCount()) { gWfView = WF_LIST; return; }
+  if (gWfInfoSel == 0) {
+    if (wifiStaConnectIndex(i) == 0) appToast("连接中…", 1200);
+    gWfView = WF_LIST;
+    gWfSel = i;
+  } else if (gWfInfoSel == 1) {
+    wfAskPass(i);
+  } else if (gWfInfoSel == 2) {
+    wifiStaDel(i);
+    appToast("已删除", 1200);
+    gWfView = WF_LIST;
+    gWfSel = 0;
+  } else {
+    gWfView = WF_LIST;
+  }
+}
+
+/* 开机联网后自动更新一次网络课表；失败退避重试两次 */
+static uint8_t  gNetTtTries = 0;
+static uint32_t gNetTtNext  = 0;
+
+static void netTtAutoStep() {
+  if (gNetTtTries >= 3) return;
+  if (!wifiStaConnected() || !ttIsRemote()) return;
+  if ((int32_t)(millis() - gNetTtNext) < 0) return;
+  gNetTtTries++;
+  gNetTtNext = millis() + 30000;
+  int r = netFetchToFile(ttRemoteUrl(), "/tt_net.tmp");
+  if (r > 0) {
+    int n = ttLoadFile("/tt_net.tmp");
+    appLog("[tt] net %d -> %d\n", r, n);
+    if (n >= 0) gNetTtTries = 3;      /* 成功就不再重试 */
+  } else {
+    appLog("[tt] net fail %d\n", r);
+  }
+  LittleFS.remove("/tt_net.tmp");
+}
+
 static void drawReader() {
   if (gRdView == 2 && rdLoaded()) { drawToc(); return; }
   if (gRdView == 0 || !rdLoaded()) { drawBookList(); return; }
@@ -1536,6 +1725,12 @@ static void enterApp(int id) {
   if (id == APP_READER) { gRdView = 0; gRdSel = 0; rdScan(); }  /* 先进书目 */
   if (id == APP_WIFICONF) { btEnd(); webcfgBegin(); }     /* 射频只有一套，先关蓝牙 */
   if (id == APP_TEXTIN) tiBegin(0, "", nullptr, APP_HOME);  /* 编号进的空缓冲区 */
+  if (id == APP_WIFI) {                    /* 射频只有一套：先关蓝牙和网页 AP */
+    btEnd();
+    webcfgEnd();
+    gWfView = WF_LIST;
+    gWfSel = 0;
+  }
   if (id == APP_SCHEDULE) {                 /* 进课表就落在当前这节上 */
     gSchDay = 0;
     gSchSel = 0;
@@ -1667,7 +1862,19 @@ static void handleKeys() {
       int n = ttDayList(schShowDay(), gDayIdx, TT_MAX);
       if ((zeroS || zeroR) && gSchSel > 0)     gSchSel--;
       if ((oneS  || oneR)  && gSchSel < n - 1) gSchSel++;
-      if (hashL) { gSchDay = 0; gSchSel = 0; schFocusNow(); }
+      if (hashL) {
+        if (ttIsRemote()) {                       /* 网络课表：长按 # 立刻更新 */
+          if (!wifiStaConnected()) appToast("先连 WiFi", 1500);
+          else {
+            int r = netFetchToFile(ttRemoteUrl(), "/tt_net.tmp");
+            int n = (r > 0) ? ttLoadFile("/tt_net.tmp") : -1;
+            LittleFS.remove("/tt_net.tmp");
+            appLog("[tt] manual %d -> %d
+", r, n);
+            appToast(n > 0 ? "课表已更新" : "更新失败", 1500);
+          }
+        } else { gSchDay = 0; gSchSel = 0; schFocusNow(); }
+      }
       else if (hashS) { gSchDay = (gSchDay + 1) % 8; gSchSel = 0; schFocusNow(); }
       if (starS) goHome();
       break;
@@ -1711,6 +1918,10 @@ static void handleKeys() {
     case APP_TEXTIN:
       if (starS) { gTiBits = 0; gTiNBits = 0; }
       else tiKey(zeroS, oneS, hashS, false);
+      break;
+
+    case APP_WIFI:
+      wfKey(zeroS, zeroR, oneS, oneR, hashS, hashL, starS);
       break;
 
     case APP_WIFICONF:
@@ -1933,8 +2144,10 @@ void setup() {
   logf("[fs] %s %uKB\n", gFsOk ? "OK" : "失败", gFsOk ? (unsigned)(LittleFS.totalBytes() / 1024) : 0u);
   if (gFsOk) {
     ttBegin();
-    logf("[tt] %d %s\n", ttCount(), ttIsOddWeek() ? "单周" : "双周");
+    logf("[tt] %d %s%s\n", ttCount(), ttIsOddWeek() ? "单周" : "双周",
+         ttIsRemote() ? " 网络" : "");
     rdInit();
+    wifiStaBegin();                     /* 读 /wifi.json，连不连由主循环决定 */
   }
 
   gApp = APP_HOME;
@@ -1957,8 +2170,19 @@ void loop() {
   btPoll();
   wifiApPoll();
   webcfgPoll();          /* WebServer 轮询，少调一次就卡住不响应 */
+  wifiStaPoll();         /* STA 连接状态机 */
+  wifiStaSyncStep();     /* 连上后做一次 SNTP 校时 */
+  netTtAutoStep();       /* 网络课表：开机拉一次 */
 
   uint32_t now = millis();
+
+  /* 开机 3 秒后自动连第一个已保存的 WiFi（校时、拉网络课表都靠它）。
+   * 网页配置的 AP 开着时不动射频。 */
+  static bool bootNet = false;
+  if (!bootNet && now > 3000) {
+    bootNet = true;
+    if (!webcfgOn()) wifiStaConnectBest();
+  }
 
   /* 开机指示：闪 3 秒后熄灭 */
   if (gLedStopAt) {
@@ -2045,6 +2269,11 @@ void loop() {
           case APP_BTCONF:    drawBtConf(); break;
           case APP_WIFICONF:  drawWifiConf(); break;
           case APP_TEXTIN:    drawTextInput(); break;
+          case APP_WIFI:
+            if (gWfView == WF_SCAN)      drawWifiScan();
+            else if (gWfView == WF_INFO) drawWifiInfo();
+            else                         drawWifiList();
+            break;
         }
       }
       drawToast();
