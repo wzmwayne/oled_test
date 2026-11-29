@@ -213,6 +213,7 @@ static void oledCmd(uint8_t c) { i2cWrite(gOledAddr, 0x00, &c, 1); }
  * 光设置页/列窗口就要 6 次事务，开销比数据本身还大。 */
 static void oledCmdSeq(const uint8_t *c, size_t n) { i2cWrite(gOledAddr, 0x00, c, n); }
 static bool gRowBusy = false;    /* 本帧有行在滚（含起滚前的停顿），clearBuf 每帧清零 */
+static bool gUiDirty = false;    /* 有按键改过界面状态：下一轮立刻重画，不等 120ms */
 static void clearBuf() { memset(gBuf, 0, sizeof(gBuf)); gRowBusy = false; }
 
 static void setPixel(int x, int y, bool on) {
@@ -1283,35 +1284,36 @@ static void tiSubmit() {
   gTiDone = nullptr;
 }
 
+/* 只有两行：上面是已输入的字符，下面是正在敲的 0/1 位。
+ * 位数放在标题栏右侧（8/8 时带个 #，提示可以转换了），
+ * 不再单占一行 —— 原来第三行正好压在 toast 上，看着像"没刷新"。 */
 static void drawTextInput() {
-  char title[16];
-  snprintf(title, sizeof(title), "输入%s", gTiTarget ? "口令" : "SSID");
-  drawTitleBar(title);
+  char title[16], cnt[12];
+  snprintf(title, sizeof(title), "%s", gTiTarget ? "输入口令" : "输入SSID");
+  snprintf(cnt, sizeof(cnt), "%d/8%s", gTiNBits, gTiNBits >= 8 ? "#" : "");
+  drawTitleBarRight(title, cnt);
 
-  /* 第一行：已输入的字符，太长就显示尾部 */
+  /* 第一行：已输入的字符，太长就显示尾部（留 1px 边距，别贴边） */
   int w = textWidthScaled(gTiText, 1);
-  int x = 0;
-  if (w > SCREEN_W) x = SCREEN_W - w;
-  drawText(x, 18, gTiText);
+  int x = (w > SCREEN_W - 2) ? (SCREEN_W - 2 - w) : 1;
+  if (gTiText[0]) drawText(x, 16, gTiText);
 
-  /* 第二行：正在敲的位 */
-  char b[20];
+  /* 第二行：当前位，4 位一组分开，末尾补 '_' 当光标 */
+  char b[24];
   int o = 0;
-  for (int i = 0; i < gTiNBits; i++) b[o++] = ((gTiBits >> (gTiNBits - 1 - i)) & 1) ? '1' : '0';
+  for (int i = 0; i < gTiNBits; i++) {
+    if (i == 4) b[o++] = ' ';
+    b[o++] = ((gTiBits >> (gTiNBits - 1 - i)) & 1) ? '1' : '0';
+  }
   b[o] = 0;
   if (gTiNBits < 8) { b[o++] = '_'; b[o] = 0; }
   drawText(2, 34, o ? b : "_");
-
-  /* 第三行：位数提示 */
-  char h[24];
-  snprintf(h, sizeof(h), "%d/8  #转换", gTiNBits);
-  drawText(2, 50, h);
 }
 
-/* 返回 true 表示这帧要重画 */
-static void tiKey(bool zeroS, bool oneS, bool hashS, bool starS) {
-  if (zeroS && gTiNBits < 8) { gTiBits = (gTiBits << 1) | 0; gTiNBits++; }
-  if (oneS  && gTiNBits < 8) { gTiBits = (gTiBits << 1) | 1; gTiNBits++; }
+/* zeroCnt/oneCnt 是这一轮要压进多少位：短按 1 下，长按按住会连发。 */
+static void tiKey(uint8_t zeroCnt, uint8_t oneCnt, bool hashS, bool starS) {
+  while (zeroCnt-- && gTiNBits < 8) { gTiBits = (uint16_t)(gTiBits << 1); gTiNBits++; }
+  while (oneCnt--  && gTiNBits < 8) { gTiBits = (uint16_t)((gTiBits << 1) | 1); gTiNBits++; }
   if (starS) { gTiBits = 0; gTiNBits = 0; }
 
   if (hashS) {
@@ -1752,7 +1754,7 @@ static void handleKeys() {
   bool any = false;
   for (int i = 0; i < KEY_N; i++)
     if (gEvt[i].shortPress || gEvt[i].longPress || gEvt[i].repeat) { any = true; break; }
-  if (any) gLastActivity = millis();
+  if (any) { gLastActivity = millis(); gUiDirty = true; }
 
   /* 倒计时闪烁期间，任意键都算"我看见了"，直接停 */
   if (any && flashActive()) { flashStop(); return; }
@@ -1915,8 +1917,10 @@ static void handleKeys() {
       break;
 
     case APP_TEXTIN:
+      /* 长按 0/1 要能连发，否则按住不动看起来就像"屏幕不刷新" */
       if (starS) { gTiBits = 0; gTiNBits = 0; }
-      else tiKey(zeroS, oneS, hashS, false);
+      else tiKey((uint8_t)((zeroS ? 1 : 0) + zeroR),
+                 (uint8_t)((oneS  ? 1 : 0) + oneR), hashS, false);
       break;
 
     case APP_WIFI:
@@ -2226,6 +2230,8 @@ void loop() {
     if (toastNow != toastPrev) { toastPrev = toastNow; lastDraw = 0; }
 
     /* 倒计时闪烁：白/黑 250ms 交替 */
+    if (gUiDirty) { gUiDirty = false; lastDraw = 0; }   /* 按键后立即补一帧 */
+
     bool flashing = flashActive();
     if (flashing && (int32_t)(now - gFlashNext) >= 0) {
       gFlashNext  = now + FLASH_STEP;
