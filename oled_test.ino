@@ -1513,13 +1513,19 @@ static int     gWfInfoSel = 0;
 static int     gWfInfoIdx = -1;
 static char    gWfNewSsid[WF_SSID_MAX + 1] = "";
 
-/* 列表尾部两个固定项：立即校时、添加 WiFi */
-static int wfRowCount() { return wifiStaCount() + 2; }
+/* 列表尾部三个固定项：立即校时、禁用/启用、添加 WiFi */
+static int wfRowCount() { return wifiStaCount() + 3; }
 
 static void itemWfSaved(int i, char *buf, size_t n, char *rt, size_t rn) {
   int c = wifiStaCount();
-  if (i == c)      { snprintf(buf, n, "立即校时");   rt[0] = 0; return; }
-  if (i > c)       { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
+  if (i == c)      { snprintf(buf, n, "立即校时"); rt[0] = 0; return; }
+  if (i == c + 1)  {
+    bool off = wifiStaDisabled();
+    snprintf(buf, n, "%s", off ? "启用 WiFi" : "禁用 WiFi");
+    snprintf(rt, rn, "%s", off ? "已禁用" : "");
+    return;
+  }
+  if (i > c + 1)   { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
   snprintf(buf, n, "%s", wifiStaSsid(i));
   bool cur = wifiStaConnected() && !strcmp(wifiStaSsid(i), wifiStaCurSsid());
   snprintf(rt, rn, "%s", cur ? "已连" : "");
@@ -1544,6 +1550,7 @@ static void drawWifiList() {
   if (gWfSel < 0)  gWfSel = 0;
   char st[12];
   wifiStaStateText(st, sizeof(st));
+  if (wifiStaDisabled()) snprintf(st, sizeof(st), "已禁用");
   uiList("WiFi", st, n, gWfSel, 3, ROW1, itemWfSaved);
 }
 
@@ -1568,6 +1575,7 @@ static void drawWifiInfo() {
 
 /* 扫描会阻塞 1~2 秒：先把"扫描中"打到屏上，再去扫 */
 static void wfScanNow() {
+  if (wifiStaDisabled()) { appToast("WiFi 已禁用", 1500); return; }
   clearBuf();
   drawLoading("WiFi", "扫描中", 0);
   flushDiff();
@@ -1594,6 +1602,7 @@ static void wfAskPass(int savedIdx) {
 
 /* 手动 NTP：先画"校时中"再发（DNS+等包最多 3 秒），成功后写 RTC 并重画 */
 static void wfSyncNow() {
+  if (wifiStaDisabled())  { appToast("WiFi 已禁用", 1500); return; }
   if (!wifiStaConnected()) { appToast("先连 WiFi", 1500); return; }
   clearBuf();
   drawLoading("WiFi", "校时中", 0);
@@ -1620,8 +1629,19 @@ static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
       if (hashS) wfSyncNow();
       return;
     }
-    if (gWfSel > wifiStaCount()) {                  /* 添加 WiFi */
-      if (hashS) { wfScanNow(); gWfView = WF_SCAN; }
+    if (gWfSel == wifiStaCount() + 1) {             /* 禁用 / 启用 */
+      if (hashS) {
+        bool off = !wifiStaDisabled();
+        wifiStaSetDisabled(off);
+        appToast(off ? "WiFi 已禁用" : "WiFi 已启用", 1600);
+      }
+      return;
+    }
+    if (gWfSel > wifiStaCount() + 1) {              /* 添加 WiFi */
+      if (!hashS) return;
+      if (wifiStaDisabled()) { appToast("WiFi 已禁用，先启用", 1600); return; }
+      wfScanNow();
+      gWfView = WF_SCAN;
       return;
     }
     if (hashL) {
@@ -1631,8 +1651,10 @@ static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
       return;
     }
     if (hashS) {
-      if (wifiStaConnectIndex(gWfSel) == 0) appToast("连接中…", 1200);
-      else appToast("射频被网页配置占用", 1800);
+      int r = wifiStaConnectIndex(gWfSel);
+      if (r == 0)       appToast("连接中…", 1200);
+      else if (r == -2) appToast("WiFi 已禁用，先启用", 1600);
+      else              appToast("射频被网页配置占用", 1800);
     }
     return;
   }
@@ -2104,8 +2126,9 @@ static void handleCmd(char *cmd) {
   else if (!strcasecmp(cmd, "wifi")) {
     char st[12];
     int code = wifiStaStateText(st, sizeof(st));
-    logf("sta %s(%d) '%s' ip %s rssi%d wl%d\n", st, code,
-         wifiStaCurSsid(), wifiStaIp(), wifiStaRssi(), wifiStaLastStatus());
+    logf("sta %s(%d) '%s' ip %s rssi%d wl%d dis%d\n", st, code,
+         wifiStaCurSsid(), wifiStaIp(), wifiStaRssi(), wifiStaLastStatus(),
+         wifiStaDisabled() ? 1 : 0);
     for (int i = 0; i < wifiStaCount(); i++)
       logf("  %d '%s'\n", i, wifiStaSsid(i));
     if (ttIsRemote()) logf("  tt %s\n", ttRemoteUrl());

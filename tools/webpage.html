@@ -68,7 +68,7 @@ function info(){
     h+=row('存储',d.fsfree+'KB 可用 / '+d.fstotal+'KB');
     h+=row('课表',d.tt+' 条 · 时区 UTC'+(d.tz>=0?'+':'')+d.tz);
     h+=row('蓝牙',d.bt?'已连接':'未启用');
-    h+=row('WiFi',d.wifi?('已连 '+esc(d.wifis)+' '+d.wip):'未连接');
+    h+=row('WiFi',d.wfdis?'已禁用（设备上启用后才连）':(d.wifi?('已连 '+esc(d.wifis)+' '+d.wip):'未连接'));
     if(d.tturl)h+=row('课表源',esc(d.tturl));
     h+=row('开机',up$(d.up));
     $('#info').innerHTML=h;
