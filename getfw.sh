@@ -73,10 +73,10 @@ put() {
 }
 
 echo "写入 $DST:"
-put "oled_test.ino.bin" "oled-app-$TAG.bin"
+put "esp32c3_timer.ino.bin" "esp32c3timer-app-$TAG.bin"
 
 if [ "$MODE" = "full" ]; then
-  put "oled-full.bin" "oled-full-$TAG.bin"
+  put "esp32c3timer-full.bin" "esp32c3timer-full-$TAG.bin"
   echo
   echo "整包刷写地址 0x0（会清掉 NVS/绑定，刷完手机端要忘记设备重新配对）"
 else

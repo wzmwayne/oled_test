@@ -1,8 +1,9 @@
-# 桌面时钟 / 课表终端（ESP32-C3）
+# esp32c3-timer
 
-128×64 OLED 桌面时钟：时间、精确时钟、正计时、倒计时、课表、离线阅读器。
-零依赖固件，只用 ESP32 自带外设；字库放进独立 flash 分区 mmap，不占 RAM。
-配置全部走蓝牙（手机 App），设备自己不开热点、不联网。
+ESP32-C3 桌面计时终端：时间、精确时钟、正计时、倒计时、课表、离线阅读器，
+128×64 OLED 显示。固件主体在 esp32c3_timer/（Arduino 要求 sketch 目录名
+与 .ino 同名），字库放进独立 flash 分区 mmap，不占 RAM。
+配置走蓝牙（手机 App）或临时网页热点，两者与 STA 联网互斥（射频只有一套）。
 
 ## 硬件
 
@@ -29,15 +30,15 @@ fqbn 后面**必须带 `:CDCOnBoot=cdc`**，否则板载 Type-C 看不到任何�
 （C3 默认 `Serial` = UART0 GPIO20/21，与原生 USB 不通）。
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc .
-arduino-cli upload  -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc .
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc esp32c3_timer
+arduino-cli upload  -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc esp32c3_timer
 arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200
 ```
 
 | 产物 | 刷写地址 | 用途 |
 |---|---|---|
-| `oled_test.ino.bin` | `0x10000` | 只换固件，字库、书库、NVS 都保留 |
-| `oled-full.bin`（4MB 整包） | `0x0` | 含字库；**会清掉 NVS、绑定和书库** |
+| `esp32c3_timer.ino.bin` | `0x10000` | 只换固件，字库、书库、NVS 都保留 |
+| `esp32c3timer-full.bin`（4MB 整包） | `0x0` | 含字库；**会清掉 NVS、绑定和书库** |
 
 分区表改过、字库变大时只能刷整包；只刷 app 时固件与字库必须同一版，
 否则字库 mount 会自己判定不匹配并关掉（屏幕不出字，日志里有一行提示）。
@@ -346,20 +347,23 @@ python3 tools/genfont_c.py --chars "测试屏幕"
 ## 目录
 
 ```
-oled_test/
-├── oled_test.ino         固件主体（界面/按键/OLED/DS3231/命令行）
-├── src/
-│   ├── btconf.cpp/.h     BLE 配置服务（JSON 命令 + 二进制传书）
-│   ├── reader.cpp/.h     阅读器（.ezzbk，ROM tinfl 解 deflate）
-│   ├── timetable.cpp/.h  课表存储与查询
-│   └── font_wqy14.h      字库声明（点阵数据在 font 分区）
+oled_test/               （仓库目录名保持不变）
+├── esp32c3_timer/        ← 真正的 sketch 目录，名字必须与 .ino 一致
+│   ├── esp32c3_timer.ino 固件主体（界面/按键/屏/DS3231/命令行）
+│   ├── partitions.csv    4MB 分区表（放 sketch 内才会被采用）
+│   ├── build_opt.h       编译选项
+│   └── src/
+│       ├── btconf.cpp/.h     BLE 配置服务（JSON 命令 + 二进制传书）
+│       ├── webcfg.cpp/.h     网页配置（AP + HTTP，页面 deflate 压缩）
+│       ├── wifiap.cpp/.h     AP 启停（8.5dBm 限功率）
+│       ├── wifista.cpp/.h    STA 连接/扫描/SNTP/HTTP 下载
+│       ├── reader.cpp/.h     阅读器（.ezzbk，ROM tinfl 解 deflate）
+│       ├── timetable.cpp/.h  课表存储与查询
+│       └── font_wqy14.h      字库声明（点阵数据在 font 分区）
 ├── android/              手机端 App（Kotlin）
-├── docs/ble-protocol.md  BLE 协议（App / 固件共用契约）
-├── tools/
-│   ├── genfont_c.py      字库生成器
-│   ├── ezbk2ezzbk.py     ezbk → ezzbk 转换（备用，主力是 neobook）
-│   └── xlsx2tt.py        课表 Excel → JSON
-├── partitions.csv        4MB 分区表
+├── docs/                 协议与设计文档
+├── tools/                字库/页面/课表等生成脚本
+├── font.bin              字库镜像（刷到 font 分区）
 ├── refresh.sh            本地编译 + 合并整包（排障用）
 ├── getfw.sh              拉最新固件到 /sdcard/Download
 └── getapk.sh             拉最新 App 到 /sdcard/Download

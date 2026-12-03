@@ -78,13 +78,13 @@ jobs:
           arduino-cli compile -j "$(nproc)" --build-path .build \
             --build-property "upload.maximum_size=1638400" \
             --build-property "compiler.cache_cmd=ccache" \
-            --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" .
+            --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc" esp32c3_timer
           ccache -s
 
       - name: Size report
         run: |
           NM=$(find ~/.arduino15/packages/esp32/tools -name 'riscv32-esp-elf-nm' | head -1)
-          ELF=.build/oled_test.ino.elf
+          ELF=.build/esp32c3_timer.ino.elf
           echo "== 最大的 30 个符号 =="
           "$NM" --size-sort -S --defined-only "$ELF" | tail -30
           echo "== 各目标文件贡献（前 25） =="
@@ -94,22 +94,22 @@ jobs:
         run: |
           ESTOOL=$(find ~/.arduino15/packages/esp32/tools/esptool_py -type f -name esptool | head -1)
           echo "esptool: $ESTOOL"
-          "$ESTOOL" --chip esp32c3 merge-bin -o oled-full.bin \
+          "$ESTOOL" --chip esp32c3 merge-bin -o esp32c3timer-full.bin \
             --pad-to-size 4MB --flash-mode dio --flash-freq 80m --flash-size 4MB \
-            0x0      .build/oled_test.ino.bootloader.bin \
-            0x8000   .build/oled_test.ino.partitions.bin \
+            0x0      .build/esp32c3_timer.ino.bootloader.bin \
+            0x8000   .build/esp32c3_timer.ino.partitions.bin \
             0xe000   .build/boot_app0.bin \
-            0x10000  .build/oled_test.ino.bin \
+            0x10000  .build/esp32c3_timer.ino.bin \
             0x1A0000 font.bin
-          ls -lh oled-full.bin .build/oled_test.ino.bin
+          ls -lh esp32c3timer-full.bin .build/esp32c3_timer.ino.bin
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: firmware
           path: |
-            oled-full.bin
-            .build/oled_test.ino.bin
+            esp32c3timer-full.bin
+            .build/esp32c3_timer.ino.bin
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -119,9 +119,9 @@ jobs:
           name: build-${{ github.run_number }}
           body: |
             自动构建产物
-            - oled-full.bin : 完整镜像，刷 0x0（含字库）
-            - oled_test.ino.bin : 仅应用，刷 0x10000
+            - esp32c3timer-full.bin : 完整镜像，刷 0x0（含字库）
+            - esp32c3_timer.ino.bin : 仅应用，刷 0x10000
           files: |
-            oled-full.bin
-            .build/oled_test.ino.bin
+            esp32c3timer-full.bin
+            .build/esp32c3_timer.ino.bin
 

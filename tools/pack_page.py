@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tools/webpage.html -> src/webpage_gz.h（raw deflate + C 数组）。
+"""tools/webpage.html -> esp32c3_timer/src/webpage_gz.h（raw deflate + C 数组）。
 
 固件里用 ROM 的 tinfl 解压后再发，比内联明文省一半多 flash。
 """
@@ -14,7 +14,7 @@ ROOT = os.path.dirname(HERE)
 
 def main():
     src = os.path.join(HERE, 'webpage.html')
-    dst = os.path.join(ROOT, 'src', 'webpage_gz.h')
+    dst = os.path.join(ROOT, 'esp32c3_timer', 'src', 'webpage_gz.h')
     raw = open(src, 'rb').read()
     c = zlib.compressobj(9, zlib.DEFLATED, -14)     # raw deflate，与 tinfl 对应
     blob = c.compress(raw) + c.flush()

@@ -33,7 +33,7 @@ extern bool btIsConnected();
 #define PAGE_SZ  8
 
 static WebServer *gSrv = nullptr;
-static char  gSsid[24] = "OLED-Panel";
+static char  gSsid[24] = "ESP32C3-Timer";
 static char  gPass[12] = "";
 static bool  gOn = false;
 static bool  gFail = false;         /* 上次启动失败，页面显示原因 */
@@ -400,7 +400,7 @@ static void bindRoutes() {
 void webcfgBeginEx(const char *ssid, const char *pass) {
   if (gOn) return;
   gFail = false;
-  snprintf(gSsid, sizeof(gSsid), "%s", (ssid && *ssid) ? ssid : "OLED-Panel");
+  snprintf(gSsid, sizeof(gSsid), "%s", (ssid && *ssid) ? ssid : "ESP32C3-Timer");
   snprintf(gPass, sizeof(gPass), "%s", pass ? pass : "");
   if (!wifiApStart(gSsid, gPass, 6)) {
     gFail = true;
@@ -420,7 +420,7 @@ void webcfgBegin() {
   /* WPA2 口令必须 8~63 位：给 8 位数字，屏幕上用 1 倍字显示正好放得下 */
   snprintf(gPass, sizeof(gPass), "%08u",
            (unsigned)(10000000u + (esp_random() % 90000000u)));
-  snprintf(gSsid, sizeof(gSsid), "OLED-%04X", (unsigned)(esp_random() & 0xFFFF));
+  snprintf(gSsid, sizeof(gSsid), "TIMER-%04X", (unsigned)(esp_random() & 0xFFFF));
 
   if (!wifiApStart(gSsid, gPass, 6)) {
     gFail = true;
