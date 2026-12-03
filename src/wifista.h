@@ -17,14 +17,9 @@
 #define WF_PASS_MAX  63
 #define WF_SCAN_MAX  24
 
-/* 挂载 LittleFS 之后调用一次：读 /wifi.json 与"被禁用"标记 */
+/* 挂载 LittleFS 之后调用一次：只读 /wifi.json，不碰射频。
+ * 联网必须由用户进 WiFi 应用手动发起，开机不自动连。 */
 void wifiStaBegin();
-
-/* ---- 手动禁用（存 NVS）----
- * 禁用后：不自动连、不扫描、不校时、不拉课表；射频也会关掉。
- * 只有再进来点"启用"才恢复。 */
-bool wifiStaDisabled();
-void wifiStaSetDisabled(bool off);
 /* 主循环调用：连接状态机。不要在读大文件/画帧里调，很快 */
 void wifiStaPoll();
 /* 主循环调用：连上后若还没校时，做一次 SNTP（最多阻塞 3 秒） */

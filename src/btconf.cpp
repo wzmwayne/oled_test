@@ -746,6 +746,11 @@ static void btStartTask(void *arg) {
    * 名字就随扫描响应一起被丢弃，手机只能看到 MAC、看不到设备名。
    * 所以必须：先关扫描响应 -> 设名字（落入广播包）-> 再单独配扫描响应。 */
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  /* 广播数据对象在 NimBLEDevice 里是常驻的：deinit/init 之后上一轮的
+   * AD 结构还留着，再 setName 会叠加成重复字段 -> 超过 31 字节被截断，
+   * 手机看到的就是乱码名字。每次重建前先清干净。 */
+  adv->stop();
+  adv->clearData();
   adv->enableScanResponse(false);        /* 关键：让 setName 走 m_advData */
   adv->setName(BT_DEV_NAME);
 
@@ -798,6 +803,7 @@ void btPoll() {
 }
 
 bool btIsConnected() { return gState == BT_CONNECTED; }
+bool btActive()       { return gState != BT_STOPPED; }
 bool btStarting()    { return gState == BT_STARTING; }
 
 const char *btStateText() {

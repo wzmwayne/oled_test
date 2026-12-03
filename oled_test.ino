@@ -1513,19 +1513,13 @@ static int     gWfInfoSel = 0;
 static int     gWfInfoIdx = -1;
 static char    gWfNewSsid[WF_SSID_MAX + 1] = "";
 
-/* 列表尾部三个固定项：立即校时、禁用/启用、添加 WiFi */
-static int wfRowCount() { return wifiStaCount() + 3; }
+/* 列表尾部两个固定项：立即校时、添加 WiFi */
+static int wfRowCount() { return wifiStaCount() + 2; }
 
 static void itemWfSaved(int i, char *buf, size_t n, char *rt, size_t rn) {
   int c = wifiStaCount();
   if (i == c)      { snprintf(buf, n, "立即校时"); rt[0] = 0; return; }
-  if (i == c + 1)  {
-    bool off = wifiStaDisabled();
-    snprintf(buf, n, "%s", off ? "启用 WiFi" : "禁用 WiFi");
-    snprintf(rt, rn, "%s", off ? "已禁用" : "");
-    return;
-  }
-  if (i > c + 1)   { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
+  if (i > c)       { snprintf(buf, n, "+ 添加 WiFi"); rt[0] = 0; return; }
   snprintf(buf, n, "%s", wifiStaSsid(i));
   bool cur = wifiStaConnected() && !strcmp(wifiStaSsid(i), wifiStaCurSsid());
   snprintf(rt, rn, "%s", cur ? "已连" : "");
@@ -1550,7 +1544,6 @@ static void drawWifiList() {
   if (gWfSel < 0)  gWfSel = 0;
   char st[12];
   wifiStaStateText(st, sizeof(st));
-  if (wifiStaDisabled()) snprintf(st, sizeof(st), "已禁用");
   uiList("WiFi", st, n, gWfSel, 3, ROW1, itemWfSaved);
 }
 
@@ -1575,7 +1568,6 @@ static void drawWifiInfo() {
 
 /* 扫描会阻塞 1~2 秒：先把"扫描中"打到屏上，再去扫 */
 static void wfScanNow() {
-  if (wifiStaDisabled()) { appToast("WiFi 已禁用", 1500); return; }
   clearBuf();
   drawLoading("WiFi", "扫描中", 0);
   flushDiff();
@@ -1602,7 +1594,6 @@ static void wfAskPass(int savedIdx) {
 
 /* 手动 NTP：先画"校时中"再发（DNS+等包最多 3 秒），成功后写 RTC 并重画 */
 static void wfSyncNow() {
-  if (wifiStaDisabled())  { appToast("WiFi 已禁用", 1500); return; }
   if (!wifiStaConnected()) { appToast("先连 WiFi", 1500); return; }
   clearBuf();
   drawLoading("WiFi", "校时中", 0);
@@ -1629,19 +1620,8 @@ static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
       if (hashS) wfSyncNow();
       return;
     }
-    if (gWfSel == wifiStaCount() + 1) {             /* 禁用 / 启用 */
-      if (hashS) {
-        bool off = !wifiStaDisabled();
-        wifiStaSetDisabled(off);
-        appToast(off ? "WiFi 已禁用" : "WiFi 已启用", 1600);
-      }
-      return;
-    }
-    if (gWfSel > wifiStaCount() + 1) {              /* 添加 WiFi */
-      if (!hashS) return;
-      if (wifiStaDisabled()) { appToast("WiFi 已禁用，先启用", 1600); return; }
-      wfScanNow();
-      gWfView = WF_SCAN;
+    if (gWfSel > wifiStaCount()) {                  /* 添加 WiFi */
+      if (hashS) { wfScanNow(); gWfView = WF_SCAN; }
       return;
     }
     if (hashL) {
@@ -1652,9 +1632,8 @@ static void wfKey(bool zeroS, bool zeroR, bool oneS, bool oneR,
     }
     if (hashS) {
       int r = wifiStaConnectIndex(gWfSel);
-      if (r == 0)       appToast("连接中…", 1200);
-      else if (r == -2) appToast("WiFi 已禁用，先启用", 1600);
-      else              appToast("射频被网页配置占用", 1800);
+      if (r == 0) appToast("连接中…", 1200);
+      else        appToast("射频被占用", 1800);
     }
     return;
   }
@@ -1757,6 +1736,58 @@ static void drawToast() {
 }
 
 
+/* ==================== 射频归属（蓝牙 / 网页热点 / STA 三选一） ====================
+ * ESP32-C3 只有一套 2.4G 射频，三个功能同时开会互相抢：实测蓝牙搜不到、
+ * 广播名乱码、连上也断。所以进任何需要射频的应用前都先做互斥确认，
+ * 让用户自己决定"关掉谁、开启谁"。 */
+enum { RADIO_FREE = 0, RADIO_BT, RADIO_AP, RADIO_STA };
+
+static int8_t gCfmApp = -1;                 /* 待确认进入的应用，-1 = 没有弹窗 */
+static char   gCfmL1[28] = "";
+static char   gCfmL2[28] = "";
+
+static uint8_t radioOwner() {
+  if (btActive())        return RADIO_BT;
+  if (webcfgOn())        return RADIO_AP;
+  if (wifiStaRadioOn())  return RADIO_STA;
+  return RADIO_FREE;
+}
+
+static const char *radioName(uint8_t r) {
+  switch (r) {
+    case RADIO_BT:  return "蓝牙";
+    case RADIO_AP:  return "网页热点";
+    case RADIO_STA: return "WiFi";
+    default:        return "";
+  }
+}
+
+/* 这个应用需要哪种射频 */
+static uint8_t radioNeed(int id) {
+  if (id == APP_BTCONF)   return RADIO_BT;
+  if (id == APP_WIFICONF) return RADIO_AP;
+  if (id == APP_WIFI)     return RADIO_STA;
+  return RADIO_FREE;
+}
+
+/* 执行切换：把别人的射频关掉（自己要的那路不动） */
+static void radioSwitchFor(int id) {
+  uint8_t need = radioNeed(id);
+  if (need == RADIO_FREE) return;
+  if (need != RADIO_BT  && btActive())       btEnd();
+  if (need != RADIO_AP  && webcfgOn())       webcfgEnd();
+  if (need != RADIO_STA && wifiStaRadioOn()) wifiStaAbort();
+  appLog("[rf] -> %s\n", radioName(need));
+}
+
+/* 确认弹窗：三行字 + 底部提示 */
+static void drawRadioConfirm() {
+  drawTitleBar("切换射频");
+  drawCenter(20, gCfmL1);
+  drawCenter(36, gCfmL2);
+  drawCenter(52, "#确定 *取消");
+}
+
 /* ==================== 导航 ==================== */
 static void goHome() {
   if (gApp == APP_BTCONF) btEnd();          /* 离开蓝牙页立即关服务 */
@@ -1777,7 +1808,22 @@ static void goHome() {
 }
 static void enterApp(int id) {
   if (id < 0 || id >= APP_COUNT) return;
-  if (gApp == APP_BTCONF && id != APP_BTCONF) btEnd();
+
+  /* 射频互斥：要的射频正被别的功能占着 -> 弹确认，按 # 才真的切 */
+  uint8_t need = radioNeed(id);
+  if (need != RADIO_FREE) {
+    uint8_t own = radioOwner();
+    if (own != RADIO_FREE && own != need) {
+      snprintf(gCfmL1, sizeof(gCfmL1), "关闭%s", radioName(own));
+      snprintf(gCfmL2, sizeof(gCfmL2), "并开启%s？", radioName(need));
+      gCfmApp = (int8_t)id;
+      gScr = SCR_APP;
+      gLastActivity = millis();
+      logf("[rf] ask %s->%s\n", radioName(own), radioName(need));
+      return;
+    }
+  }
+  radioSwitchFor(id);                 /* 顺序：先把别人的关掉，再开自己的 */
 
   /* 隐藏应用永远不进"上次应用"，否则主页长按 * 又能回去 */
   gHiddenApp = appHidden(id);
@@ -1792,11 +1838,10 @@ static void enterApp(int id) {
   logf("[app] %s\n", APP_NAME[id]);
   if (id == APP_BTCONF) btBegin();          /* 进页面异步启动蓝牙 */
   if (id == APP_READER) { gRdView = 0; gRdSel = 0; rdScan(); }  /* 先进书目 */
-  if (id == APP_WIFICONF) { btEnd(); webcfgBegin(); }     /* 射频只有一套，先关蓝牙 */
+  if (id == APP_WIFICONF) webcfgBegin();    /* 射频已由 radioSwitchFor 清场 */
   if (id == APP_TEXTIN) tiBegin(0, "", nullptr, APP_HOME);  /* 编号进的空缓冲区 */
-  if (id == APP_WIFI) {                    /* 射频只有一套：先关蓝牙和网页 AP */
-    btEnd();
-    webcfgEnd();
+  if (id == APP_WIFI) {
+    /* 不自动连：进来只是"允许用 WiFi"，具体连哪个由用户按 # 决定 */
     gWfView = WF_LIST;
     gWfSel = 0;
   }
@@ -1830,6 +1875,19 @@ static void handleKeys() {
   bool hashS = gEvt[KEY_HASH].shortPress, hashL = gEvt[KEY_HASH].longPress;
   bool zeroS = gEvt[KEY_0].shortPress,  oneS  = gEvt[KEY_1].shortPress;
   uint16_t zeroR = gEvt[KEY_0].repeat,  oneR  = gEvt[KEY_1].repeat;
+
+  /* ---- 射频切换确认：吃掉所有按键 ---- */
+  if (gCfmApp >= 0) {
+    if (hashS) {
+      int id = gCfmApp;
+      gCfmApp = -1;
+      enterApp(id);
+    } else if (starS || starL) {
+      gCfmApp = -1;
+      logf("[rf] cancel\n");
+    }
+    return;
+  }
 
   /* ---- 长按 * ：全局规则 ---- */
   if (starL) {
@@ -2126,9 +2184,8 @@ static void handleCmd(char *cmd) {
   else if (!strcasecmp(cmd, "wifi")) {
     char st[12];
     int code = wifiStaStateText(st, sizeof(st));
-    logf("sta %s(%d) '%s' ip %s rssi%d wl%d dis%d\n", st, code,
-         wifiStaCurSsid(), wifiStaIp(), wifiStaRssi(), wifiStaLastStatus(),
-         wifiStaDisabled() ? 1 : 0);
+    logf("sta %s(%d) '%s' ip %s rssi%d wl%d\n", st, code,
+         wifiStaCurSsid(), wifiStaIp(), wifiStaRssi(), wifiStaLastStatus());
     for (int i = 0; i < wifiStaCount(); i++)
       logf("  %d '%s'\n", i, wifiStaSsid(i));
     if (ttIsRemote()) logf("  tt %s\n", ttRemoteUrl());
@@ -2265,13 +2322,8 @@ void loop() {
 
   uint32_t now = millis();
 
-  /* 开机 3 秒后自动连第一个已保存的 WiFi（校时、拉网络课表都靠它）。
-   * 网页配置的 AP 开着时不动射频。 */
-  static bool bootNet = false;
-  if (!bootNet && now > 3000) {
-    bootNet = true;
-    if (!webcfgOn()) wifiStaConnectBest();
-  }
+  /* 开机不再自动联网：射频只有一套，蓝牙/热点/STA 抢起来会互相搞坏。
+   * 要联网就手动进 WiFi 应用（见 radioSwitchFor）。 */
 
   /* 开机指示：闪 3 秒后熄灭 */
   if (gLedStopAt) {
@@ -2351,7 +2403,8 @@ void loop() {
     if (wantFrame && now - lastDraw >= interval) {
       lastDraw = now;
       clearBuf();
-      if (gScr == SCR_MENU)    drawMenu();
+      if (gCfmApp >= 0) drawRadioConfirm();
+      else if (gScr == SCR_MENU)    drawMenu();
       else if (gScr == SCR_ID) drawIdInput();
       else {
         switch (gApp) {

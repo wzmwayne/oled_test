@@ -15,7 +15,6 @@
 #include <WiFiUdp.h>
 #include <esp_wifi.h>
 #include <LittleFS.h>
-#include <Preferences.h>
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -46,7 +45,6 @@ static int      gTrying = -1;
 static bool     gNeedSync = false;
 static char     gCur[WF_SSID_MAX + 1] = "";
 static char     gIp[16] = "-";
-static bool     gDisabled = false;   /* 用户手动禁用：不自动连、不扫描、不校时 */
 
 static const uint32_t CONN_MS = 25000;   /* 有的路由器 DHCP 慢，给足时间 */
 
@@ -125,27 +123,7 @@ static void wfLoad() {
   appLog("[sta] saved %d\n", gSavedN);
 }
 
-bool wifiStaDisabled() { return gDisabled; }
-
-void wifiStaSetDisabled(bool off) {
-  if (gDisabled == off) return;
-  gDisabled = off;
-  Preferences p;
-  p.begin("cfg", false);
-  p.putBool("wfoff", off);
-  p.end();
-  if (off) wifiStaAbort();
-  appLog("[sta] %s\n", off ? "disabled" : "enabled");
-}
-
-void wifiStaBegin() {
-  Preferences p;
-  p.begin("cfg", true);
-  gDisabled = p.getBool("wfoff", false);
-  p.end();
-  wfLoad();
-  if (gDisabled) appLog("[sta] disabled by user\n");
-}
+void wifiStaBegin() { wfLoad(); }
 
 int wifiStaCount() { return gSavedN; }
 
@@ -216,7 +194,6 @@ int wifiStaStateText(char *buf, size_t n) {
 
 int wifiStaConnectIndex(int i) {
   if (i < 0 || i >= gSavedN) return -1;
-  if (gDisabled) return -2;               /* 被手动禁用 */
   if (webcfgOn()) return -1;              /* 网页 AP 占着射频 */
 
   appLog("[sta] connect %s\n", gSaved[i].ssid);
@@ -237,7 +214,7 @@ int wifiStaConnectIndex(int i) {
 }
 
 void wifiStaConnectBest() {
-  if (gDisabled || gSavedN <= 0 || webcfgOn()) return;
+  if (gSavedN <= 0 || webcfgOn()) return;
   if (gState != WS_OFF) return;
   wifiStaConnectIndex(0);
 }
@@ -258,14 +235,6 @@ void wifiStaAbort() {
 
 void wifiStaPoll() {
   if (gState == WS_OFF) return;
-
-  /* 用户在界面里禁用了 WiFi：立刻收摊，射频也一起关掉 */
-  if (gDisabled) {
-    gState = WS_OFF; gTrying = -1; gNeedSync = false;
-    gCur[0] = 0; copyStr(gIp, sizeof(gIp), "-");
-    if (!webcfgOn()) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
-    return;
-  }
 
   /* 网页配置一开 AP，射频就归它了；这里只清状态，不去关射频 */
   if (webcfgOn()) {
@@ -313,7 +282,6 @@ void wifiStaSyncStep() {
 /* ==================== 扫描 ==================== */
 int wifiStaScan() {
   gScanN = 0;
-  if (gDisabled) return -2;
   if (webcfgOn()) return -1;
   if (ESP.getFreeHeap() < 40000) return -5;
 
@@ -452,7 +420,6 @@ static uint32_t httpDateEpoch(const char *host) {
 }
 
 bool wifiTimeSync() {
-  if (gDisabled) { appLog("[ntp] wifi disabled\n"); return false; }
   if (gState != WS_OK) { appLog("[ntp] no link\n"); return false; }
   if (ESP.getFreeHeap() < 40000) { appLog("[ntp] low heap\n"); return false; }
 

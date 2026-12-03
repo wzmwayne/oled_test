@@ -111,7 +111,6 @@ static void apiInfo() {
   d["tz"] = btCfgGetTz();
   d["bt"] = btIsConnected();
   d["wifi"] = wifiStaConnected();
-  d["wfdis"] = wifiStaDisabled();
   d["wifis"] = wifiStaCurSsid();
   d["wip"] = wifiStaIp();
   d["tturl"] = ttIsRemote() ? ttRemoteUrl() : "";
@@ -138,7 +137,6 @@ static void apiInfo() {
 static void apiWifiGet() {
   JsonDocument d;
   d["ok"] = true;
-  d["disabled"] = wifiStaDisabled();
   d["cur"] = wifiStaCurSsid();
   d["ip"] = wifiStaIp();
   d["up"] = wifiStaConnected();

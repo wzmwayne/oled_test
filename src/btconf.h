@@ -17,6 +17,7 @@ void btBegin();          /* 启动 BLE，生成新 PIN，开始广播 */
 void btEnd();            /* 关闭 BLE 并释放内存（deinit true） */
 void btPoll();           /* 主循环里调用，处理状态变化 */
 bool btIsConnected();
+bool btActive();             /* 蓝牙服务是否占着射频（启动中/广播中/已连接） */
 bool btStarting();           /* 正在初始化，界面显示加载动画 */
 const char *btStateText();   /* "等待连接" / "已连接" / "已停止" */
 const char *btPinText();     /* 当前 6 位 PIN */
