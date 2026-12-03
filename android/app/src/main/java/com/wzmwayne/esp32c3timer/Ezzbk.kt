@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 /**
  * .ezzbk 容器校验（设备端阅读格式，规范见 neobook/notes/ezzbk-spec-v0.1.md）。

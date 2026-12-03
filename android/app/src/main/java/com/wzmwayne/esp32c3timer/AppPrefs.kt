@@ -1,9 +1,9 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.content.Context
 
 object AppPrefs {
-    private const val FILE = "oled_panel"
+    private const val FILE = "esp32c3timer"
     private const val KEY_PIN = "pin"
     private const val KEY_LAST_MAC = "last_mac"
     private const val KEY_LAST_NAME = "last_name"

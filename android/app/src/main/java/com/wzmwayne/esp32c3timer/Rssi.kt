@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.content.Context
 import androidx.core.content.ContextCompat

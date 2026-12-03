@@ -78,7 +78,7 @@
             android:layout_height="match_parent"
             android:fillViewport="true">
 
-            <com.wzmwayne.oledpanel.TimetableView
+            <com.wzmwayne.esp32c3timer.TimetableView
                 android:id="@+id/timetable"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />

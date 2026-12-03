@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.view.LayoutInflater
 import android.view.View

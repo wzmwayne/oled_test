@@ -82,7 +82,7 @@
                     android:layout_weight="1"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="OLED-Panel"
+                    android:text="ESP32C3-Timer"
                     android:textColor="@color/fg"
                     android:textSize="17sp"
                     android:textStyle="bold" />

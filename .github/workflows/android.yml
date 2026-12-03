@@ -34,12 +34,12 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: oled-panel-debug
+          name: esp32c3timer-debug
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Rename APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk oled-panel.apk
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk esp32c3timer.apk
 
       - name: Publish prerelease
         uses: softprops/action-gh-release@v2
@@ -49,5 +49,5 @@ jobs:
           name: apk-build-${{ github.run_number }}
           body: |
             自动构建的 Android 配置 App（debug 签名）
-            - oled-panel.apk：可直接安装
-          files: oled-panel.apk
+            - esp32c3timer.apk：可直接安装
+          files: esp32c3timer.apk

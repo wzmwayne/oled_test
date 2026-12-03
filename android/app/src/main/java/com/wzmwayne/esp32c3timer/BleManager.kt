@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
@@ -108,7 +108,7 @@ object BleManager {
 
         state = State.CONNECTING
         deviceAddress = address
-        deviceName = name?.takeIf { it.isNotBlank() } ?: "OLED 设备"
+        deviceName = name?.takeIf { it.isNotBlank() } ?: "计时器"
         lastRssi = 0
         currentMtu = 23
         notifyReady = false

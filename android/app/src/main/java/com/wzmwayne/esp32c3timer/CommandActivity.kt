@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.Manifest
 import android.app.DatePickerDialog
@@ -1002,7 +1002,7 @@ class CommandActivity : AppCompatActivity(), BleManager.Listener {
     }
 
     private fun updateConnectionUi() {
-        tvDeviceName.text = BleManager.deviceName ?: "OLED 设备"
+        tvDeviceName.text = BleManager.deviceName ?: "计时器"
         when (BleManager.state) {
             BleManager.State.CONNECTED -> {
                 tvDot.setTextColor(ContextCompat.getColor(this, R.color.ok))

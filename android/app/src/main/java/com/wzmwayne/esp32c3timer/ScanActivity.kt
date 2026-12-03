@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
@@ -217,7 +217,7 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
         scanning = true
         filteredPhase = true
         btnScan.setText(R.string.stop_scan)
-        updateScanStatus("正在扫描 OLED 设备…", R.color.accent)
+        updateScanStatus("正在扫描 计时器…", R.color.accent)
 
         startLeScan(true)
         handler.postDelayed(fallbackRunnable, 4500)
@@ -235,7 +235,7 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
                 // If the phone drops the name from results, the unfiltered fallback
                 // below still finds the device.
                 val filter = ScanFilter.Builder()
-                    .setDeviceName("OLED-Panel")
+                    .setDeviceName("ESP32C3-Timer")
                     .build()
                 sc.startScan(listOf(filter), settings, scanCallback)
             } else {
@@ -301,7 +301,8 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
 
     private fun handleScanResult(result: ScanResult) {
         val name = resolveName(result)
-        if (filteredPhase && !name.startsWith("OLED")) return
+        // 兼容旧固件（广播名 OLED-Panel）与新固件（ESP32C3-Timer）
+        if (filteredPhase && !name.startsWith("ESP32C3") && !name.startsWith("OLED")) return
 
         val address = try {
             result.device.address
@@ -340,7 +341,7 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
         }.sortedWith(
             compareByDescending<DeviceAdapter.DeviceUi> {
                 BleManager.state == BleManager.State.CONNECTED && it.address == BleManager.deviceAddress
-            }.thenByDescending { it.name.startsWith("OLED") }
+            }.thenByDescending { it.name.startsWith("ESP32C3") }
                 .thenByDescending { it.rssi }
         )
         deviceAdapter.submit(list)
@@ -389,7 +390,7 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
             return
         }
         cardLast.visibility = View.VISIBLE
-        tvLastName.text = AppPrefs.lastName(this).ifBlank { "OLED 设备" }
+        tvLastName.text = AppPrefs.lastName(this).ifBlank { "计时器" }
         tvLastMac.text = mac
         val connectedHere = BleManager.state == BleManager.State.CONNECTED && BleManager.deviceAddress == mac
         btnLastConnect.setText(if (connectedHere) R.string.open_console else R.string.connect)
@@ -409,7 +410,7 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
             BleManager.State.CONNECTED -> {
                 tvDot.setTextColor(ContextCompat.getColor(this, R.color.ok))
                 tvScanStatus.setTextColor(ContextCompat.getColor(this, R.color.ok))
-                tvScanStatus.text = "已连接 " + (BleManager.deviceName ?: "OLED-Panel")
+                tvScanStatus.text = "已连接 " + (BleManager.deviceName ?: "ESP32C3-Timer")
             }
             BleManager.State.CONNECTING -> {
                 tvDot.setTextColor(ContextCompat.getColor(this, R.color.warn))
@@ -442,7 +443,7 @@ class ScanActivity : AppCompatActivity(), BleManager.Listener {
         cardNotice.visibility = View.VISIBLE
         tvNoticeTitle.setText(R.string.permission_title)
         tvNoticeBody.text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            "需要「附近的设备」权限才能发现并连接 OLED 时钟。若已拒绝，请到系统设置中手动授予。"
+            "需要「附近的设备」权限才能发现并连接 计时器。若已拒绝，请到系统设置中手动授予。"
         } else {
             "Android 11 及以下需要位置权限才能获取 BLE 扫描结果。若已拒绝，请到系统设置中手动授予。"
         }

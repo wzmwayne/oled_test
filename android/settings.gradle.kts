@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OLEDPanel"
+rootProject.name = "ESP32C3Timer"
 include(":app")

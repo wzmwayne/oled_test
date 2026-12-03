@@ -23,16 +23,16 @@ if [ -z "${TAG:-}" ]; then
 fi
 echo "最新版本: $TAG"
 
-OUT="$DST/oled-panel-$TAG.apk"
+OUT="$DST/esp32c3timer-$TAG.apk"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 build_url() {
   local mode="$1" base="$2"
   if [ "$mode" = "replace" ]; then
-    printf '%s%s/releases/download/%s/oled-panel.apk' "$base" "$REPO" "$TAG"
+    printf '%s%s/releases/download/%s/esp32c3timer.apk' "$base" "$REPO" "$TAG"
   else
-    printf '%shttps://github.com/%s/releases/download/%s/oled-panel.apk' "$base" "$REPO" "$TAG"
+    printf '%shttps://github.com/%s/releases/download/%s/esp32c3timer.apk' "$base" "$REPO" "$TAG"
   fi
 }
 
@@ -46,7 +46,7 @@ for entry in "${MIRRORS[@]}"; do
   if curl -fsS -L --connect-timeout 8 -m 600 "${extra[@]}" -o "$OUT" "$url" \
      && [ -s "$OUT" ] && ! head -c 16 "$OUT" | grep -qi '<!doctype'; then
     dt=$(( $(date +%s) - t0 )); [ "$dt" -lt 1 ] && dt=1
-    echo "  下载 oled-panel.apk  ($(du -h "$OUT" | cut -f1) / ${dt}s via ${base#https://})"
+    echo "  下载 esp32c3timer.apk  ($(du -h "$OUT" | cut -f1) / ${dt}s via ${base#https://})"
     ok=1
     break
   fi
@@ -56,8 +56,8 @@ done
 
 if [ "$ok" = "0" ]; then
   echo "  镜像全不通，回退 gh CLI" >&2
-  gh release download "$TAG" --repo "$REPO" --pattern "oled-panel.apk" --dir "$TMP" --clobber
-  cp "$TMP/oled-panel.apk" "$OUT"
+  gh release download "$TAG" --repo "$REPO" --pattern "esp32c3timer.apk" --dir "$TMP" --clobber
+  cp "$TMP/esp32c3timer.apk" "$OUT"
 fi
 
 printf '  %-30s %8s  sha256=%s\n' "$(basename "$OUT")" \

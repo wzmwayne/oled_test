@@ -1,4 +1,4 @@
-package com.wzmwayne.oledpanel
+package com.wzmwayne.esp32c3timer
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -70,7 +70,7 @@ class LogActivity : AppCompatActivity(), LogStore.Listener {
         }
         val text = list.joinToString("\n") { LogStore.formatLine(it) }
         val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        manager.setPrimaryClip(ClipData.newPlainText("OLED 日志", text))
+        manager.setPrimaryClip(ClipData.newPlainText("设备日志", text))
         toast("已复制 " + list.size + " 条日志")
     }
 

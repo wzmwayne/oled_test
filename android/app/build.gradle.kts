@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.wzmwayne.oledpanel"
+    namespace = "com.wzmwayne.esp32c3timer"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.wzmwayne.oledpanel"
+        applicationId = "com.wzmwayne.esp32c3timer"
         minSdk = 24
         targetSdk = 34
         versionCode = 1
