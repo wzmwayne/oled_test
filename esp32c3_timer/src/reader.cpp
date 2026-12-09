@@ -239,6 +239,7 @@ static int utf8Put(char *dst, uint32_t cp) {
  * 也就是看到的重字。 */
 static uint32_t layout(uint32_t start) {
   uint32_t pos = start;
+  bool pageBreak = false;      /* 撞上章标题：本页到此为止，标题留给下一页 */
 
   for (int li = 0; li < RD_LINES; li++) {
     char *out = gLines[li];
@@ -258,6 +259,15 @@ static uint32_t layout(uint32_t start) {
       if (cp == '\\' && (p == 0 || byteAt(p - 1) == '\n')) {
         p = nx;
         continue;
+      }
+
+      /* 每章强制换页：章标题永远从新页第一行开始。
+       * 页内已经排过内容就停在这里（标题这个字不消费，留给下一页），
+       * 这样章首页排版干净，也顺带让"上一页"能精确落在页边界上。 */
+      if (cp == '#' && w == 0 && lineLvl == 0 && li > 0 &&
+          (p == 0 || byteAt(p - 1) == '\n')) {
+        pageBreak = true;
+        break;
       }
 
       /* 卷/章标题行照常排版：只把行首的 # 去掉，记下级别供高亮用。
@@ -289,6 +299,11 @@ static uint32_t layout(uint32_t start) {
     while (n > 0 && out[n - 1] == ' ') out[--n] = 0;
     gLineLvl[li] = (uint8_t)(lineLvl > 2 ? 2 : lineLvl);
     gLineOff[li] = lineOff;
+
+    if (pageBreak) {                      /* 章标题在 pos，本页就到这里 */
+      for (int k = li; k < RD_LINES; k++) { gLines[k][0] = 0; gLineLvl[k] = 0; gLineOff[k] = pos; }
+      break;
+    }
 
     if (p <= pos) {                       /* 一个字都没排进去，收工 */
       pos = p;
@@ -777,8 +792,29 @@ const char *rdLine(int i) { return (i >= 0 && i < RD_LINES) ? gLines[i] : ""; }
 uint8_t rdLineLevel(int i)  { return (i >= 0 && i < RD_LINES) ? gLineLvl[i] : 0; }
 uint32_t rdLineOffset(int i){ return (i >= 0 && i < RD_LINES) ? gLineOff[i] : 0; }
 
-/* 当前所在的章节：最后一个起始位置 <= gStart 的目录项 */
+/* 目录是否已经扫过 pos：只有扫过，gTocOff 里才有 pos 之前的所有章节 */
+bool rdTocCovers(uint32_t pos) {
+  if (!gOpen) return false;
+  return gTocDone || gTocPos > pos;
+}
+
+/* 把目录补扫到 pos 之后（阻塞，调用方自己画加载提示）。
+ * 返回 true 表示已经覆盖到 pos。大书可能要一两秒。 */
+bool rdTocScanTo(uint32_t pos) {
+  if (!gOpen) return false;
+  while (!rdTocCovers(pos)) {
+    if (!tocPump(16 * 1024)) break;
+  }
+  return rdTocCovers(pos);
+}
+
+uint32_t rdPos() { return gStart; }
+
+/* 当前所在的章节：最后一个起始位置 <= gStart 的目录项。
+ * 目录还没扫到当前位置时返回 -1 —— 以前这里会返回"最后一个已扫到的章"，
+ * 于是刚打开书就按 # 会显示一个早得多的章节（向前漂移）。 */
 int rdCurrentTocIndex() {
+  if (!rdTocCovers(gStart)) return -1;
   int best = 0;
   for (int i = 0; i < gTocN; i++)
     if (gTocOff[i] <= gStart) best = i;
@@ -848,14 +884,51 @@ void rdNext() {
   rdSaveProgress();
 }
 
-/* 本章起点：最后一个 <= pos 的目录偏移；没有目录（或 pos 在第一章之前）返回 0 */
-static uint32_t chapterStart(uint32_t pos) {
+/* 从 pos 往前找最近的行首 # 标题（1~2 级），最多回退 CHAPTER_BACK 字节。
+ * 不依赖目录：目录还没扫到这里时也能给出正确的章首。
+ * 找不到就返回 0（当整本书一章）。 */
+#define CHAPTER_BACK (64 * 1024)
+
+static uint32_t chapterStartScan(uint32_t pos) {
+  if (pos == 0) return 0;
+  uint32_t lo = (pos > CHAPTER_BACK) ? pos - CHAPTER_BACK : 0;
+  uint32_t p = lo;
+  if (lo > 0) {                           /* 从整行开头起扫，别把半个标题算进去 */
+    while (p < pos && byteAt(p) != '\n') p++;
+    if (p < pos) p++;
+  }
   uint32_t best = 0;
-  for (int i = 0; i < gTocN; i++) {
-    if (gTocOff[i] > pos) break;          /* gTocOff 是递增的 */
-    best = gTocOff[i];
+  while (p < pos) {
+    if (byteAt(p) == '#') {
+      uint32_t q = p, h = 0;
+      while (q < pos && byteAt(q) == '#') { h++; q++; }
+      uint32_t r = q;
+      while (r < pos && byteAt(r) == ' ') r++;
+      uint8_t c = byteAt(r);
+      if (h <= 2 && c != '\n' && c != '\r' && c != 0xFF) best = p;   /* 记录最后一个 */
+    }
+    while (p < pos) {                     /* 跳到下一行行首 */
+      uint32_t nx = p;
+      uint32_t c = cpAt(p, &nx);
+      if (c == 0) { p = pos; break; }
+      p = nx;
+      if (c == '\n') break;
+    }
   }
   return best;
+}
+
+/* 本章起点：目录已覆盖就用目录（精确），否则回退扫描 */
+static uint32_t chapterStart(uint32_t pos) {
+  if (rdTocCovers(pos)) {
+    uint32_t best = 0;
+    for (int i = 0; i < gTocN; i++) {
+      if (gTocOff[i] > pos) break;        /* gTocOff 是递增的 */
+      best = gTocOff[i];
+    }
+    return best;
+  }
+  return chapterStartScan(pos);
 }
 
 void rdPrev() {

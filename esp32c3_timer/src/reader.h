@@ -39,7 +39,10 @@ int  rdPercent();
 const char *rdLine(int i);
 uint8_t  rdLineLevel(int i);          /* 0=正文 1=# 卷标题 2=## 章标题 */
 uint32_t rdLineOffset(int i);         /* 该行对应的正文偏移 */
-int      rdCurrentTocIndex();         /* 当前章节在目录里的下标 */
+int      rdCurrentTocIndex();         /* 当前章节下标；目录还没扫到当前位置时返回 -1 */
+uint32_t rdPos();                     /* 当前页起始偏移 */
+bool     rdTocCovers(uint32_t pos);   /* 目录是否已扫过 pos */
+bool     rdTocScanTo(uint32_t pos);   /* 阻塞补扫目录到 pos（调用方自己画加载提示） */
 void rdNext();
 void rdPrev();
 void rdSaveProgress();

@@ -66,10 +66,11 @@ static int gTzHour = 8;
 /* 屏幕亮度：只有 5 档，直接写 SSD1306 的对比度寄存器 0x81。
  * 这块屏对低端不敏感，0x08 和 0x20 几乎看不出差别，所以档位拉开写死，
  * 不做 gamma、不做百分比换算，0 键降一档、1 键升一档，立即存 NVS。 */
-static const uint8_t BR_REG[5] = { 0x08, 0x30, 0x60, 0x90, 0xCF };
-#define BR_N 5
+/* L0=0x00 直接全黑（相当于关屏但总线还活着），L1..L5 逐级变亮 */
+static const uint8_t BR_REG[6] = { 0x00, 0x08, 0x30, 0x60, 0x90, 0xCF };
+#define BR_N 6
 #define OLED_CONTRAST 0x7F   /* 仅 oledInit 的初始值，运行时由 BR_REG 覆盖 */
-static int      gBrIdx        = 2;    /* 0..4，对应 BR_REG[] */
+static int      gBrIdx        = 3;    /* 0..5，对应 BR_REG[]，默认 L3=0x60 */
 
 #define LED_PIN   8
 #define LED_ON    LOW
@@ -545,14 +546,14 @@ static void contrastApply() {
 static void contrastSave() {
   Preferences p;
   p.begin("cfg", false);
-  p.putInt("br5", gBrIdx);
+  p.putInt("br6", gBrIdx);   /* 换键名：旧的 br5 是 5 级表的下标，语义不同 */
   p.end();
 }
 
 static void contrastLoad() {
   Preferences p;
   p.begin("cfg", true);
-  int v = p.getInt("br5", -1);
+  int v = p.getInt("br6", -1);
   p.end();
   if (v >= 0 && v < BR_N) gBrIdx = v;
 }
@@ -567,7 +568,7 @@ static void contrastStep(int dir) {
   contrastApply();
   contrastSave();
   char b[16];
-  snprintf(b, sizeof(b), "L%d %02X", gBrIdx + 1, brReg());
+  snprintf(b, sizeof(b), "L%d %02X", gBrIdx, brReg());
   toast(b, 800);
 }
 
@@ -623,7 +624,7 @@ static bool dsReadTime(RtcTime &t) {
 static bool dsWriteTimeRaw(const RtcTime &t);
 static bool dsReadTime(RtcTime &t);
 static bool dsReadTimeFwd(RtcTime &t);
-static void rtcTick();
+static void rtcAnchorNow();   /* 立刻读一次 RTC 并锚定内部时钟 */
 
 bool appRtcWriteUnix(uint32_t ts) {
   /* 入参是 UTC 秒；RTC 存本地时间，所以先加上时区偏移 */
@@ -638,7 +639,7 @@ bool appRtcWriteUnix(uint32_t ts) {
   rt.minute = (uint8_t)tmv.tm_min;
   rt.second = (uint8_t)tmv.tm_sec;
   bool ok = dsWriteTimeRaw(rt);
-  if (ok) rtcTick();          /* 写完立刻读回，屏幕不用等下一个 1 秒周期 */
+  if (ok) rtcAnchorNow();     /* 写完立刻读回，屏幕不用等下一轮对表 */
   return ok;
 }
 
@@ -654,7 +655,9 @@ static int32_t daysFromEpoch(int y, int m, int d) {
 
 bool appRtcReadUnix(uint32_t *ts) {
   RtcTime t;
-  if (!dsReadTimeFwd(t)) return false;
+  /* 内部时钟一直在走，直接用它，不用为了取时间再打一次 I2C */
+  if (gNowOk) t = gNow;
+  else if (!dsReadTimeFwd(t)) return false;
   int32_t days = daysFromEpoch(t.year, t.month, t.day);
   /* RTC 里是本地时间，减掉时区偏移还原成 UTC 秒 */
   int64_t local = (int64_t)days * 86400
@@ -820,28 +823,108 @@ static void flashStart()  {
 }
 static void flashStop()   { gFlashUntil = 0; }
 
-/* 时间缓存：1 Hz 读 RTC，毫秒用 millis 补 */
-static RtcTime  gNow;
-static bool     gNowOk = false;
-static uint32_t gNowMs = 0;
-/* 显示秒数的页面用 10Hz 读 RTC：1Hz 读的话，秒跳变最晚可以晚一整秒才显示，
- * 看上去钟就"慢了一秒"。 */
-#define RTC_FAST_MS 100
+/* ---------------- 时钟：内部走表，定期对表 ----------------
+ * 现场 I2C 有接触不良的迹象（偶发卡死/花屏），所以不再每秒读 DS3231：
+ *   · 平时完全不碰 RTC，用 millis 把 gNow 一秒一秒推下去；
+ *   · 每 RTC_SYNC_MS 对一次表：先读一次记住当前秒，然后每 RTC_POLL_MS 读一次，
+ *     等秒数跳变的那一刻把 gNow 锚定到新的整秒（锚点误差 = 一个轮询周期）；
+ *   · 读不到、或等了 RTC_SYNC_WAIT 还不跳秒，就判掉线：内部继续走，
+ *     第四行弹 e:rtc_offline（走现有 toast，不新造 UI）。
+ */
+#define RTC_SYNC_MS   30000u    /* 30 秒对一次表 */
+#define RTC_POLL_MS      10u    /* 对表时密集轮询的间隔 */
+#define RTC_SYNC_WAIT  2500u    /* 最多等 2.5 秒还不跳秒就判掉线 */
 
-static void rtcTick() {
-  RtcTime t;
-  uint32_t now = millis();
-  if (dsReadTime(t)) {
-    /* 秒跳变发生在上一轮到现在之间，取中点当边界：
-     * 毫秒显示的偏差从 -100ms 变成 ±50ms。 */
-    bool bumped = gNowOk && t.second != gNow.second;
-    gNow = t;
-    gNowOk = true;
-    gNowMs = bumped ? now - (RTC_FAST_MS / 2) : now;
-  } else {
-    gNowOk = false;
+static RtcTime  gNow;
+static bool     gNowOk      = false;
+static uint32_t gNowMs      = 0;        /* 当前这一秒的起点（millis） */
+static bool     gRtcOnline  = true;
+static bool     gSyncBusy   = false;    /* 正在等跳秒 */
+static uint8_t  gSyncSecond = 0;        /* 本轮第一次读到的秒数 */
+static uint32_t gSyncStart  = 0;        /* 本轮开始时刻 */
+static uint32_t gSyncLast   = 0;        /* 上一次轮询时刻 */
+static uint32_t gSyncNext   = 0;        /* 下一轮对表时刻 */
+
+static void nextSecond(RtcTime &t) {
+  if (++t.second < 60) return;
+  t.second = 0;
+  if (++t.minute < 60) return;
+  t.minute = 0;
+  if (++t.hour < 24) return;
+  t.hour = 0;
+  static const uint8_t DIM[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+  bool leap = ((t.year % 4 == 0 && t.year % 100 != 0) || (t.year % 400 == 0));
+  int dim = DIM[t.month - 1] + ((t.month == 2 && leap) ? 1 : 0);
+  if (++t.day <= dim) return;
+  t.day = 1;
+  if (++t.month <= 12) return;
+  t.month = 1;
+  t.year++;
+}
+
+/* 用 millis 推进内部时钟（每轮循环调用，几乎零成本） */
+static void rtcAdvance(uint32_t now) {
+  if (!gNowOk) return;
+  while ((uint32_t)(now - gNowMs) >= 1000) {
+    gNowMs += 1000;
+    nextSecond(gNow);
   }
 }
+
+static void rtcMarkOffline(uint32_t now) {
+  gSyncBusy = false;
+  gSyncNext = now + RTC_SYNC_MS;
+  if (!gRtcOnline) return;
+  gRtcOnline = false;
+  logf("[rtc] offline\n");
+  toast("e:rtc_offline", 2500);
+}
+
+/* 立刻读一次并锚定：开机、写完时间、唤醒后用 */
+static void rtcAnchorNow() {
+  RtcTime t;
+  uint32_t now = millis();
+  if (!dsReadTime(t)) { rtcMarkOffline(now); return; }
+  gNow      = t;
+  gNowOk    = true;
+  gNowMs    = now;
+  gSyncBusy = false;
+  gSyncNext = now + RTC_SYNC_MS;
+  gRtcOnline = true;
+}
+
+/* 主循环调用：平时什么都不做，到点才密集轮询等跳秒 */
+static void rtcService(uint32_t now) {
+  if (gScreenOff) return;                 /* 息屏不碰总线 */
+
+  if (!gSyncBusy) {
+    if ((int32_t)(now - gSyncNext) < 0) return;
+    RtcTime t;
+    if (!dsReadTime(t)) { rtcMarkOffline(now); return; }
+    gSyncSecond = t.second;
+    gSyncStart  = now;
+    gSyncLast   = now;
+    gSyncBusy   = true;
+    return;
+  }
+
+  if ((uint32_t)(now - gSyncLast) < RTC_POLL_MS) return;
+  gSyncLast = now;
+
+  RtcTime t;
+  if (dsReadTime(t) && t.second != gSyncSecond) {
+    /* 跳秒这一刻：秒边界就在上次轮询到现在之间，取当前时刻当锚点 */
+    gNow       = t;
+    gNowOk     = true;
+    gNowMs     = now;
+    gSyncBusy  = false;
+    gSyncNext  = now + RTC_SYNC_MS;
+    if (!gRtcOnline) { gRtcOnline = true; logf("[rtc] back\n"); }
+    return;
+  }
+  if ((uint32_t)(now - gSyncStart) >= RTC_SYNC_WAIT) rtcMarkOffline(now);
+}
+
 static uint32_t subMilli() { return (millis() - gNowMs) % 1000; }
 
 /* 供 timetable.cpp 算 ISO 周数用，避免它直接依赖这里的 static 变量 */
@@ -900,7 +983,7 @@ static void screenWake() {
   if (!gScreenOff) return;
   gScreenOff = false;
   oledCmd(0xAF);
-  rtcTick();               /* 息屏期间没读 RTC，醒来先对一次 */
+  gSyncNext = millis();    /* 息屏期间不碰总线，醒来下一轮循环立刻对表 */
   gPrevValid = false;      /* 息屏时屏幕被清空过，唤醒必须整屏重画 */
   keyLock();               /* 唤醒用的长按不能漏进应用 */
   gLastActivity = millis();
@@ -2036,10 +2119,20 @@ static void handleKeys() {
          * 新的一页会接着上一页的滚动偏移画，看起来像"缺字/错位"。 */
         if (turned) mqHold();
         if (hashS) {
-          if (rdTocCount() > 0) {
-            gTocSel = rdCurrentTocIndex();   /* 直接定位到正在读的这章 */
-            gRdView = 2;
-          } else appToast("无目录", 1200);
+          /* 目录是后台分帧扫的，刚开书时可能还没扫到当前位置。这里阻塞补扫
+           * （带加载动画），扫到了再定位，避免"显示一个早得多的章节"。 */
+          if (!rdTocCovers(rdPos())) {
+            clearBuf();
+            drawLoading("目录", "整理中", gAnimTick);
+            flushDiff();
+            rdTocScanTo(rdPos());
+          }
+          if (rdTocCount() == 0) appToast("无目录", 1200);
+          else {
+            int sel = rdCurrentTocIndex();
+            if (sel < 0) appToast("e:toc_missing", 1500);
+            else { gTocSel = sel; gRdView = 2; }
+          }
         }
         if (starS) { rdSaveProgress(); gRdView = 0; rdScan(); }
       }
@@ -2102,8 +2195,8 @@ static void printInfo() {
   logf("info %s %uMHz fw%uKB heap%u\n", ESP.getChipModel(),
        (unsigned)ESP.getCpuFreqMHz(), (unsigned)(ESP.getSketchSize() / 1024),
        (unsigned)(ESP.getFreeHeap() / 1024));
-  logf("oled %s 0x%02X br%d i2cerr%u\n", gOledOk ? "ok" : "fail", gOledAddr,
-       gBrIdx + 1, (unsigned)gI2cErr);
+  logf("oled %s 0x%02X L%d i2cerr%u\n", gOledOk ? "ok" : "fail", gOledAddr,
+       gBrIdx, (unsigned)gI2cErr);
   if (gNowOk)
     logf("rtc %04u-%02u-%02u %02u:%02u:%02u w%d\n", gNow.year, gNow.month, gNow.day,
          gNow.hour, gNow.minute, gNow.second,
@@ -2173,7 +2266,7 @@ static void handleCmd(char *cmd) {
     if (parseDateTime(args, &y, &mo, &d, &hh, &mi, &ss)) {
       RtcTime t; t.year = y; t.month = mo; t.day = d; t.hour = hh; t.minute = mi; t.second = ss;
       logf("[cmd] %s\n", dsWriteTimeRaw(t) ? "写入成功" : "写入失败");
-      rtcTick();
+      rtcAnchorNow();
     } else logf("[cmd] settime Y-M-D H:M:S\n");
   }
   else if (!strcasecmp(cmd, "ntp")) {
@@ -2192,12 +2285,12 @@ static void handleCmd(char *cmd) {
   }
   else if (!strcasecmp(cmd, "contrast") && args) {
     int v = (int)strtol(args, NULL, 0);
-    if (v >= 1 && v <= BR_N) {
-      gBrIdx = v - 1;
+    if (v >= 0 && v < BR_N) {
+      gBrIdx = v;
       contrastApply();
       contrastSave();
     }
-    logf("[cmd] br=%d %02X\n", gBrIdx + 1, brReg());
+    logf("[cmd] br=L%d %02X\n", gBrIdx, brReg());
   }
 
   else if (!strcasecmp(cmd, "loglevel") && args) {
@@ -2259,8 +2352,8 @@ void setup() {
   gOledOk = oledInit();
   contrastLoad();
   if (gOledOk) contrastApply();
-  logf("[oled] %s 0x%02X br%d=%02X\n", gOledOk ? "ok" : "fail", gOledAddr,
-       gBrIdx + 1, brReg());
+  logf("[oled] %s 0x%02X L%d=%02X\n", gOledOk ? "ok" : "fail", gOledAddr,
+       gBrIdx, brReg());
 
   fontMount();          /* 字库从 font 分区 mmap，失败的话屏幕会显示方块 */
 
@@ -2284,7 +2377,7 @@ void setup() {
   } else {
     logf("[rtc] no ack\n");
   }
-  rtcTick();
+  rtcAnchorNow();
 
   gFsOk = LittleFS.begin(true, "/littlefs", 10, "spiffs");
   logf("[fs] %s %uKB\n", gFsOk ? "OK" : "失败", gFsOk ? (unsigned)(LittleFS.totalBytes() / 1024) : 0u);
@@ -2305,7 +2398,7 @@ void setup() {
 
 void loop() {
   uint32_t tLoop = micros();
-  static uint32_t lastRtc = 0, lastDraw = 0;
+  static uint32_t lastDraw = 0;
   static bool toastPrev = false;
   static uint8_t homeSec = 255;    /* 主页上一帧画的是哪一秒 */
   static int lastAppDrawn = -1, lastScrDrawn = -1;
@@ -2338,15 +2431,10 @@ void loop() {
     }
   }
 
-  /* RTC 只在亮屏时读（1 秒一次，只为让秒数变）；息屏期间一次都不读——
-   * 屏幕黑着没人看时间，而计时/课表都以 gNow 为锚点、用 millis 偏移推进，
-   * 不依赖轮询频率。唤醒时 screenWake() 会立即补读一次，所以醒来显示的
-   * 时间永远是刚读到的，不会用到过期的 gNow。 */
-  {
-    uint32_t rtcMs = (gScr == SCR_APP &&
-                      (gApp == APP_HOME || gApp == APP_PRECISE)) ? RTC_FAST_MS : 1000;
-    if (!gScreenOff && now - lastRtc >= rtcMs) { lastRtc = now; rtcTick(); }
-  }
+  /* 时钟：内部用 millis 推进，每 30 秒才密集对一次表（见 rtcService）。
+   * 息屏期间完全不碰 I2C，醒来自动补一次。 */
+  rtcAdvance(now);
+  rtcService(now);
 
   /* 倒计时归零 */
   if (gTdRun && tdRemain() == 0) {
