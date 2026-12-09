@@ -626,6 +626,11 @@ static bool dsReadTime(RtcTime &t);
 static bool dsReadTimeFwd(RtcTime &t);
 static void rtcAnchorNow();   /* 立刻读一次 RTC 并锚定内部时钟 */
 
+/* 内部时钟的状态（定义在下面 RTC 段，这里先声明：appRtcReadUnix 要用） */
+static RtcTime  gNow;
+static bool     gNowOk;
+static uint32_t gNowMs;
+
 bool appRtcWriteUnix(uint32_t ts) {
   /* 入参是 UTC 秒；RTC 存本地时间，所以先加上时区偏移 */
   time_t tt = (time_t)((int32_t)ts + (int32_t)gTzHour * 3600);
@@ -835,9 +840,8 @@ static void flashStop()   { gFlashUntil = 0; }
 #define RTC_POLL_MS      10u    /* 对表时密集轮询的间隔 */
 #define RTC_SYNC_WAIT  2500u    /* 最多等 2.5 秒还不跳秒就判掉线 */
 
-static RtcTime  gNow;
-static bool     gNowOk      = false;
-static uint32_t gNowMs      = 0;        /* 当前这一秒的起点（millis） */
+/* gNow / gNowOk / gNowMs 在上面已声明（appRtcReadUnix 要用） */
+/* gNowMs = 当前这一秒的起点（millis） */
 static bool     gRtcOnline  = true;
 static bool     gSyncBusy   = false;    /* 正在等跳秒 */
 static uint8_t  gSyncSecond = 0;        /* 本轮第一次读到的秒数 */
