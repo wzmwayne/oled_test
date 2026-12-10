@@ -62,6 +62,13 @@ static int      gTocN = 0;
 static uint32_t gHist[RD_HIST_MAX];
 static int      gHistN = 0;
 
+/* 章内页表缓存（见 pgCacheBuild） */
+#define PG_CACHE_MAX 512
+static uint32_t gPg[PG_CACHE_MAX];
+static int      gPgN     = 0;
+static uint32_t gPgChap  = 0;
+static bool     gPgValid = false;
+
 /* 书目 */
 static char     gBooks[RD_BOOK_MAX][RD_NAME_MAX];
 static char     gBookTitle[RD_BOOK_MAX][RD_TITLE_MAX];   /* 元数据书名，空则用文件名 */
@@ -924,12 +931,6 @@ static uint32_t chapterStartScan(uint32_t pos) {
 /* ---- 章内页表缓存 ----
  * 上一页没有历史栈时要从章首往后重排；同一章里连按 0 会把同一段重排好几遍。
  * 这里把一章的页起点记下来（每页 4 字节），之后章内前后翻都是 O(1)。 */
-#define PG_CACHE_MAX 512
-static uint32_t gPg[PG_CACHE_MAX];
-static int      gPgN     = 0;
-static uint32_t gPgChap  = 0;
-static bool     gPgValid = false;
-
 void rdPageCacheReset() { gPgValid = false; gPgN = 0; gPgChap = 0; }
 
 /* 把 chap 这一章的所有页起点算出来（最多 PG_CACHE_MAX 页 / 250ms） */
