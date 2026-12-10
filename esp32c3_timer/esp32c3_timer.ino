@@ -308,6 +308,16 @@ static bool flushDiff() {
 /* ---- 掉线检测 / 自愈 ---- */
 static bool oledInit();          /* 初始化序列（定义在下面） */
 static void contrastApply();     /* 亮度（定义在下面） */
+static uint8_t brReg();          /* 当前亮度寄存器值 */
+
+/* 轻量"显示开"序列：电荷泵 + 显示开 + 对比度。
+ * 模块掉线又插回来时 I2C 是能 ACK 的，但芯片处在复位后的默认状态
+ * （显示关、电荷泵关），只靠 ping 检不出来 —— 所以每次唤醒都重发一遍。 */
+static void oledDisplayOn() {
+  uint8_t seq[6] = { 0x8D, 0x14, 0xAF, 0x81, 0, 0xA4 };
+  seq[4] = brReg();
+  i2cWrite(gOledAddr, 0x00, seq, sizeof(seq));
+}
 
 static uint8_t  gOledFailStreak = 0;      /* 连续失败次数 */
 static uint32_t gOledRetryAt    = 0;      /* 下次尝试重连的时刻 */
@@ -325,29 +335,9 @@ static void oledIoResult(bool ok) {
   toast("e:oled_lost", 1500);
 }
 
-/* 总线解卡：从机（或干扰）把 SDA 一直拉低时，I2C 控制器再发什么都没用。
- * 用普通 GPIO 敲 9 个时钟再补一个 STOP，把从机的移位寄存器走完一帧。
- * 注意：只有连续多次重连失败才做，动得太勤反而会把好好的总线搞坏。 */
-static void oledBusUnstick() {
-  Wire.end();
-  pinMode(OLED_SDA, INPUT_PULLUP);
-  pinMode(OLED_SCL, OUTPUT);
-  digitalWrite(OLED_SCL, HIGH);
-  delayMicroseconds(5);
-  for (int i = 0; i < 9; i++) {
-    digitalWrite(OLED_SCL, LOW);  delayMicroseconds(5);
-    digitalWrite(OLED_SCL, HIGH); delayMicroseconds(5);
-  }
-  /* 手工 STOP：SCL 高电平期间 SDA 由低变高 */
-  pinMode(OLED_SDA, OUTPUT);
-  digitalWrite(OLED_SDA, LOW);  delayMicroseconds(5);
-  digitalWrite(OLED_SCL, HIGH); delayMicroseconds(5);
-  digitalWrite(OLED_SDA, HIGH); delayMicroseconds(5);
-  pinMode(OLED_SDA, INPUT_PULLUP);
-  Wire.begin(OLED_SDA, OLED_SCL, 100000);
-  Wire.setClock(gClock);
-  delay(2);
-}
+/* 注意：这里**不再**用 Wire.end()/begin() 做"总线解卡"。
+ * core 3.x 的 Wire 内部用 portMAX_DELAY 拿总线锁，热插拔瞬间很容易把锁卡住，
+ * 一旦卡住整个 loop 就停摆（表现为串口没输出、屏黑、只能 RST）。 */
 
 /* 试一次：当前地址 -> 另一个地址；成功才返回 true */
 static bool oledTryInit(uint8_t *triedAddr, bool *pinged) {
@@ -374,13 +364,6 @@ static bool oledRecover() {
   bool ok = oledTryInit(&addr, &pinged);
   logf("[oled] rec try%u ping%d init%d\n",
        (unsigned)gOledTries, pinged ? 1 : 0, ok ? 1 : 0);
-
-  if (!ok && (gOledTries % 3) == 2) {
-    oledBusUnstick();
-    logf("[oled] unstick\n");
-    ok = oledTryInit(&addr, &pinged);
-    gOledFailStreak = 0;
-  }
   if (!ok) return false;
 
   contrastApply();          /* init 里用的是 OLED_CONTRAST，恢复成用户档位 */
@@ -404,15 +387,30 @@ static void oledService(uint32_t now) {
     logf("[oled] back 0x%02X\n", gOledAddr);
     toast("ok:oled_back", 1200);
   } else {
+    /* 退避到 30 秒封顶：模块没插好时别一直打总线，
+     * 一是省 CPU，二是总线被拉低时每次事务都要等超时。 */
     gOledRetryAt = now + gOledBackoffMs;
-    if (gOledBackoffMs < 5000) gOledBackoffMs = (uint16_t)(gOledBackoffMs * 2);
+    if (gOledBackoffMs < 30000) gOledBackoffMs = (uint16_t)(gOledBackoffMs * 2);
   }
+}
+
+/* 运行中定期补一次"显示开"：模块 ACK 正常但面板被静默复位时，
+ * 最多一分钟就能自动恢复显示，不用等掉线判定的那套逻辑。 */
+#define OLED_KEEPALIVE_MS 60000u
+static uint32_t gOledKeepAlive = 0;
+
+static void oledKeepAliveStep(uint32_t now) {
+  if (!gOledOk || gScreenOff) return;
+  if ((int32_t)(now - gOledKeepAlive) < 0) return;
+  gOledKeepAlive = now + OLED_KEEPALIVE_MS;
+  oledDisplayOn();
 }
 
 /* 按键时主动探一次：模块刚掉线时写操作可能还没发生，ping 更早发现 */
 static uint32_t gOledLastPing = 0;
 
 static void oledCheckNow() {
+  if (!gOledOk) return;      /* 已经掉线：交给 oledService 按退避重连，别额外打总线 */
   uint32_t now = millis();
   if ((uint32_t)(now - gOledLastPing) < 120) return;   /* 连发按键不用每次都探 */
   gOledLastPing = now;
@@ -1129,7 +1127,17 @@ static void screenOff() {
 static void screenWake() {
   if (!gScreenOff) return;
   gScreenOff = false;
-  oledCmd(0xAF);
+  /* 息屏期间模块可能重启过（热插拔/供电抖动）：它的 I2C 还会 ACK，
+   * 但显存和寄存器都是默认值，光发 0xAF 不一定真的亮。
+   * 这里先补一遍"显示开 + 电荷泵 + 对比度"，下一帧再整屏重画。 */
+  oledDisplayOn();
+  if (gOledFailStreak >= 3 && gOledOk) {   /* 唤醒序列就写不进去：直接判掉线 */
+    gOledOk = false;
+    gOledTries = 0;
+    gOledRetryAt = millis();
+    logf("[oled] lost on wake\n");
+    toast("e:oled_lost", 1500);
+  }
   gSyncNext = millis();    /* 息屏期间不碰总线，醒来下一轮循环立刻对表 */
   gPrevValid = false;      /* 息屏时屏幕被清空过，唤醒必须整屏重画 */
   keyLock();               /* 唤醒用的长按不能漏进应用 */
@@ -2606,6 +2614,7 @@ void loop() {
   rtcAdvance(now);
   rtcService(now);
   oledService(now);          /* 屏幕掉线就按退避重连 */
+  oledKeepAliveStep(now);    /* 每分钟补一次显示开，防"能 ACK 但不显示" */
 
   /* 倒计时归零 */
   if (gTdRun && tdRemain() == 0) {
