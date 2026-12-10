@@ -196,6 +196,14 @@ void appLog(const char *fmt, ...) {
 void appToast(const char *msg, uint32_t ms) { toast(msg, ms); }
 
 /* ==================== I2C / OLED ==================== */
+/* OLED 掉线检测/自愈：模块会偶发掉线，重新上线后不会自己回到正确状态
+ * （显存、对比度、寻址模式都是旧的），必须整段重发初始化序列。
+ *   · 被动：任何一次 OLED 的 I2C 写失败就累计，连续 3 次判掉线；
+ *   · 主动：每次按键（短按/长按/repeat）顺手 ping 一次；
+ *   · 自愈：掉线后按 0.5s→1s→2s→4s→5s 退避重试，成功就整段 re-init。 */
+static void oledIoResult(bool ok);
+static bool i2cPing(uint8_t addr);
+
 static bool i2cWrite(uint8_t addr, uint8_t ctrl, const uint8_t *d, size_t n) {
   bool ok = true;
   for (size_t off = 0; off < n; off += I2C_CHUNK) {
@@ -205,7 +213,14 @@ static bool i2cWrite(uint8_t addr, uint8_t ctrl, const uint8_t *d, size_t n) {
     Wire.write(d + off, m);
     if (Wire.endTransmission() != 0) { ok = false; gI2cErr++; }
   }
+  if (addr == gOledAddr) oledIoResult(ok);   /* 只有屏幕的失败才触发自愈 */
   return ok;
+}
+
+/* 只做一次地址探测，不发数据 */
+static bool i2cPing(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
 }
 static void oledCmd(uint8_t c) { i2cWrite(gOledAddr, 0x00, &c, 1); }
 
@@ -284,6 +299,71 @@ static void flushDiff() {
     }
   }
   memcpy(gPrevBuf, gBuf, sizeof(gBuf));
+}
+
+/* ---- 掉线检测 / 自愈 ---- */
+static bool oledInit();          /* 初始化序列（定义在下面） */
+static void contrastApply();     /* 亮度（定义在下面） */
+
+static uint8_t  gOledFailStreak = 0;      /* 连续失败次数 */
+static uint32_t gOledRetryAt    = 0;      /* 下次尝试重连的时刻 */
+static uint16_t gOledBackoffMs  = 500;    /* 退避：500→1000→2000→4000→5000 */
+
+static void oledIoResult(bool ok) {
+  if (ok) { gOledFailStreak = 0; return; }
+  if (gOledFailStreak < 200) gOledFailStreak++;
+  if (gOledFailStreak < 3 || !gOledOk) return;   /* 偶发一次不算掉线 */
+  gOledOk = false;
+  gOledRetryAt = millis() + gOledBackoffMs;
+  logf("[oled] lost\n");
+  toast("e:oled_lost", 1500);
+}
+
+/* 从掉线里恢复：重新找地址（0x3C/0x3D）→ 整段 re-init → 重设对比度 */
+static bool oledRecover() {
+  if (!i2cPing(gOledAddr)) {
+    /* 总线可能被从机拉住了：先把控制器拆掉重建一次 */
+    Wire.end();
+    Wire.begin(OLED_SDA, OLED_SCL, 100000);
+    Wire.setClock(gClock);
+    uint8_t prev = gOledAddr;
+    gOledAddr = 0x3C;
+    if (!i2cPing(0x3C)) {
+      gOledAddr = 0x3D;
+      if (!i2cPing(0x3D)) { gOledAddr = prev; return false; }
+    }
+  }
+  if (!oledInit()) return false;
+  contrastApply();          /* init 里用的是 OLED_CONTRAST，恢复成用户档位 */
+  gPrevValid = false;       /* 显存是旧内容，下一帧整屏重画 */
+  gOledFailStreak = 0;
+  gOledBackoffMs = 500;
+  return true;
+}
+
+/* 主循环调用：掉线时按退避重连 */
+static void oledService(uint32_t now) {
+  if (gOledOk) return;
+  if ((int32_t)(now - gOledRetryAt) < 0) return;
+  if (oledRecover()) {
+    gOledOk = true;
+    logf("[oled] back 0x%02X\n", gOledAddr);
+    toast("ok:oled_back", 1200);
+  } else {
+    gOledRetryAt = now + gOledBackoffMs;
+    if (gOledBackoffMs < 5000) gOledBackoffMs = (uint16_t)(gOledBackoffMs * 2);
+  }
+}
+
+/* 按键时主动探一次：模块刚掉线时写操作可能还没发生，ping 更早发现 */
+static void oledCheckNow() {
+  if (i2cPing(gOledAddr)) { gOledFailStreak = 0; return; }
+  if (gOledOk) {
+    gOledOk = false;
+    logf("[oled] ping fail\n");
+    toast("e:oled_lost", 1500);
+  }
+  gOledRetryAt = 0;         /* 允许下一轮循环立刻重连 */
 }
 
 static bool oledInit() {
@@ -1953,7 +2033,11 @@ static void handleKeys() {
   bool any = false;
   for (int i = 0; i < KEY_N; i++)
     if (gEvt[i].shortPress || gEvt[i].longPress || gEvt[i].repeat) { any = true; break; }
-  if (any) { gLastActivity = millis(); gUiDirty = true; }
+  if (any) {
+    gLastActivity = millis();
+    gUiDirty = true;
+    oledCheckNow();          /* 每次按键顺手探一下屏幕还在不在 */
+  }
 
   /* 倒计时闪烁期间，任意键都算"我看见了"，直接停 */
   if (any && flashActive()) { flashStop(); return; }
@@ -2439,6 +2523,7 @@ void loop() {
    * 息屏期间完全不碰 I2C，醒来自动补一次。 */
   rtcAdvance(now);
   rtcService(now);
+  oledService(now);          /* 屏幕掉线就按退避重连 */
 
   /* 倒计时归零 */
   if (gTdRun && tdRemain() == 0) {
