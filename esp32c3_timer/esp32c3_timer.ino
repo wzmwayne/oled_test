@@ -2225,9 +2225,8 @@ static void handleKeys() {
   /* ---- 各应用 ---- */
   switch (gApp) {
     case APP_HOME:
-      if (starS) { screenOff(); break; }      /* 主页短按 * = 息屏 */
-      if (zeroS || zeroR) contrastStep(-1);   /* 0 键调暗 */
-      if (oneS  || oneR)  contrastStep(+1);   /* 1 键调亮 */
+      /* 主页不再兼职调亮度（已独立成 1011 应用）；只留 # 进菜单、* 息屏 */
+      if (starS) { screenOff(); break; }
       if (hashS) { gScr = SCR_MENU; gMenuSel = 0; }
       break;
 

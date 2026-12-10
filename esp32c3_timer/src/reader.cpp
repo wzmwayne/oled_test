@@ -548,11 +548,57 @@ static void bookMeta(File &f, uint32_t *raw, char *title, size_t tn) {
   f.seek(save);
 }
 
+/* ---- 最近打开顺序 ----
+ * 存在进度表同一个 JSON 的 "o" 数组里（最前 = 最近打开），
+ * 书架按 (最近打开顺序, 文件名) 排；没打开过的书排在后面按名字排。 */
+static char gMru[RD_BOOK_MAX][RD_NAME_MAX];
+static int  gMruN = 0;
+
+static void mruLoad(JsonDocument &doc) {
+  gMruN = 0;
+  for (JsonVariant v : doc["o"].as<JsonArray>()) {
+    const char *s = v.as<const char *>();
+    if (!s || !*s) continue;
+    if (gMruN >= RD_BOOK_MAX) break;
+    snprintf(gMru[gMruN++], RD_NAME_MAX, "%s", s);
+  }
+}
+
+static void mruSaveTo(JsonDocument &doc) {
+  JsonArray a = doc["o"].to<JsonArray>();
+  a.clear();
+  for (int i = 0; i < gMruN; i++) a.add(gMru[i]);
+}
+
+/* 刚打开的书挪到最前 */
+static void mruTouch(const char *name) {
+  if (!name || !*name) return;
+  int at = -1;
+  for (int i = 0; i < gMruN; i++) if (!strcmp(gMru[i], name)) { at = i; break; }
+  if (at == 0) return;
+  int n = (at < 0) ? gMruN : at;
+  if (n > RD_BOOK_MAX - 1) n = RD_BOOK_MAX - 1;
+  memmove(gMru[1], gMru[0], sizeof(gMru[0]) * (size_t)n);
+  snprintf(gMru[0], RD_NAME_MAX, "%s", name);
+  gMruN = n + 1;
+
+  JsonDocument d;
+  progLoad(d);
+  mruSaveTo(d);
+  progSave(d);
+}
+
+static int mruRank(const char *name) {
+  for (int i = 0; i < gMruN; i++) if (!strcmp(gMru[i], name)) return i;
+  return 9999;
+}
+
 void rdScan() {
   gBookN = 0;
 
   JsonDocument doc;
   progLoad(doc);
+  mruLoad(doc);
 
   File dir = LittleFS.open(RD_DIR);
   if (dir) {
@@ -576,7 +622,8 @@ void rdScan() {
     dir.close();
   }
 
-  /* 按名字排序，列表位置才稳定 */
+  /* 排序：最后读过的排最前，其余按文件名。
+   * 用"最近阅读顺序表"而不是时间戳，断电/改时区都不影响顺序。 */
   for (int i = 1; i < gBookN; i++) {
     char tn[RD_NAME_MAX];
     char tt[RD_TITLE_MAX];
@@ -585,8 +632,10 @@ void rdScan() {
     ts = gBookSize[i];
     tr = gBookRaw[i];
     snprintf(tt, sizeof(tt), "%s", gBookTitle[i]);
+    int rn = mruRank(tn);
     int j = i - 1;
-    while (j >= 0 && strcmp(gBooks[j], tn) > 0) {
+    while (j >= 0 && (mruRank(gBooks[j]) > rn ||
+                      (mruRank(gBooks[j]) == rn && strcmp(gBooks[j], tn) > 0))) {
       snprintf(gBooks[j + 1], RD_NAME_MAX, "%s", gBooks[j]);
       gBookSize[j + 1] = gBookSize[j];
       gBookRaw[j + 1]  = gBookRaw[j];
@@ -766,6 +815,8 @@ bool rdOpenIndex(int i) {
   tocReset();
   tocPump(256 * 1024);        /* 先扫前 256KB，目录页立刻有内容 */
 
+  mruTouch(gName);            /* 书架按"最后阅读"排序：这本排到最前 */
+
   gStart = gBookPos[i];
   if (gStart >= gSize) gStart = 0;
   layout(gStart);
@@ -835,6 +886,7 @@ void rdSaveProgress() {
   JsonDocument doc;
   progLoad(doc);
   doc["m"][gName] = gStart;
+  mruSaveTo(doc);          /* 最近阅读顺序一并落盘 */
   progSave(doc);
 
   for (int i = 0; i < gBookN; i++)
