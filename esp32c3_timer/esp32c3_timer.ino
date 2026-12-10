@@ -66,11 +66,11 @@ static int gTzHour = 8;
 /* 屏幕亮度：只有 5 档，直接写 SSD1306 的对比度寄存器 0x81。
  * 这块屏对低端不敏感，0x08 和 0x20 几乎看不出差别，所以档位拉开写死，
  * 不做 gamma、不做百分比换算，0 键降一档、1 键升一档，立即存 NVS。 */
-/* L0=0x00 直接全黑（相当于关屏但总线还活着），L1..L5 逐级变亮 */
-static const uint8_t BR_REG[6] = { 0x00, 0x08, 0x30, 0x60, 0x90, 0xCF };
-#define BR_N 6
+/* 5 级亮度：L1 最暗、L5 最亮 */
+static const uint8_t BR_REG[5] = { 0x08, 0x30, 0x60, 0x90, 0xCF };
+#define BR_N 5
 #define OLED_CONTRAST 0x7F   /* 仅 oledInit 的初始值，运行时由 BR_REG 覆盖 */
-static int      gBrIdx        = 3;    /* 0..5，对应 BR_REG[]，默认 L3=0x60 */
+static int      gBrIdx        = 2;    /* 0..4，对应 BR_REG[]，默认 L3=0x60 */
 
 #define LED_PIN   8
 #define LED_ON    LOW
@@ -709,7 +709,7 @@ static void contrastStep(int dir) {
   contrastApply();
   contrastSave();
   char b[16];
-  snprintf(b, sizeof(b), "L%d %02X", gBrIdx, brReg());
+  snprintf(b, sizeof(b), "L%d %02X", gBrIdx + 1, brReg());
   toast(b, 800);
 }
 
@@ -921,7 +921,7 @@ static void tdStopClear() { gTdRun = false; gTdTotal = 0; wakeLockRelease(WL_TIM
 /* ==================== 界面状态 ==================== */
 enum AppId {
   APP_HOME = 0, APP_PRECISE, APP_STOPWATCH, APP_TIMER, APP_SCHEDULE,  /* 菜单可见 */
-  APP_READER, APP_BTCONF, APP_WIFICONF, APP_TEXTIN, APP_WIFI,        /* 隐藏，靠 ID 进 */
+  APP_READER, APP_BTCONF, APP_WIFICONF, APP_TEXTIN, APP_WIFI, APP_BRIGHT,  /* 隐藏，靠 ID 进 */
   APP_COUNT
 };
 #define MENU_COUNT 5          /* 菜单只列前 5 项 */
@@ -935,7 +935,7 @@ enum Screen { SCR_APP, SCR_MENU, SCR_ID };
 
 static const char *APP_NAME[APP_COUNT] = {
   "主页", "精确时钟", "正计时", "倒计时", "课表",
-  "阅读器", "蓝牙配置", "网页配置", "输入法", "WiFi"
+  "阅读器", "蓝牙配置", "网页配置", "输入法", "WiFi", "亮度"
 };
 
 static int      gApp = APP_HOME;
@@ -1468,6 +1468,7 @@ static int idToAppRaw(const char *bits, int len) {
     case 8: return APP_WIFICONF;      /* 1000 */
     case 9: return APP_TEXTIN;        /* 1001 */
     case 10: return APP_WIFI;         /* 1010 */
+    case 11: return APP_BRIGHT;       /* 1011 */
     default: return -1;
   }
 }
@@ -1600,6 +1601,28 @@ static void tiKey(uint8_t zeroCnt, uint8_t oneCnt, bool hashS, bool starS) {
     tiSubmit();
     gApp = gTiAfter;
   }
+}
+
+/* 亮度页：5 级亮度条 + 当前档位；0 减 / 1 加，* 回主页 */
+static void drawBrightness() {
+  char buf[24];
+  clearBuf();
+  snprintf(buf, sizeof(buf), "L%d", gBrIdx + 1);
+  drawTitleBarRight("亮度", buf);
+
+  /* 5 格亮度条：当前档反白 */
+  const int x0 = 6, y0 = 20, cw = 20, gap = 4, h = 16;
+  char lb[2] = { 0, 0 };
+  for (int i = 0; i < BR_N; i++) {
+    int x = x0 + i * (cw + gap);
+    if (i == gBrIdx) fillRect(x, y0, x + cw - 1, y0 + h - 1);
+    else             drawRect(x, y0, x + cw - 1, y0 + h - 1);
+    lb[0] = (char)('1' + i);
+    drawTextMode(x + 7, y0 + 2, lb, 1, i != gBrIdx);
+  }
+
+  snprintf(buf, sizeof(buf), "0x%02X  0暗 1亮", brReg());
+  drawCenter(42, buf);
 }
 
 /* 蓝牙配置页：启动中显示加载动画，就绪后显示 PIN 与状态 */
@@ -2302,6 +2325,13 @@ static void handleKeys() {
       }
       break;
 
+    case APP_BRIGHT:
+      /* 只保留增/减两档操作；主页也保留了 0/1 快捷键 */
+      if (zeroS || zeroR) contrastStep(-1);
+      if (oneS  || oneR)  contrastStep(+1);
+      if (starS) goHome();
+      break;
+
     case APP_TEXTIN:
       /* 长按 0/1 要能连发，否则按住不动看起来就像"屏幕不刷新" */
       if (starS) { gTiBits = 0; gTiNBits = 0; }
@@ -2360,7 +2390,7 @@ static void printInfo() {
        (unsigned)ESP.getCpuFreqMHz(), (unsigned)(ESP.getSketchSize() / 1024),
        (unsigned)(ESP.getFreeHeap() / 1024));
   logf("oled %s 0x%02X L%d i2cerr%u fail%u\n", gOledOk ? "ok" : "fail", gOledAddr,
-       gBrIdx, (unsigned)gI2cErr, (unsigned)gOledFailStreak);
+       gBrIdx + 1, (unsigned)gI2cErr, (unsigned)gOledFailStreak);
   if (gNowOk)
     logf("rtc %04u-%02u-%02u %02u:%02u:%02u w%d\n", gNow.year, gNow.month, gNow.day,
          gNow.hour, gNow.minute, gNow.second,
@@ -2419,7 +2449,7 @@ static void handleCmd(char *cmd) {
 
   if (!strcasecmp(cmd, "info")) printInfo();
   else if (!strcasecmp(cmd, "help") || !strcmp(cmd, "?")) {
-    logf("help: info|light on/off|contrast 0-5|settime Y-M-D H:M:S|"
+    logf("help: info|light on/off|contrast 1-5|settime Y-M-D H:M:S|"
          "oled reinit|ntp|verbose|wifi|ls\n");
   }
   else if (!strcasecmp(cmd, "light") && args) {
@@ -2463,12 +2493,12 @@ static void handleCmd(char *cmd) {
   }
   else if (!strcasecmp(cmd, "contrast") && args) {
     int v = (int)strtol(args, NULL, 0);
-    if (v >= 0 && v < BR_N) {
-      gBrIdx = v;
+    if (v >= 1 && v <= BR_N) {
+      gBrIdx = v - 1;
       contrastApply();
       contrastSave();
     }
-    logf("[cmd] br=L%d %02X\n", gBrIdx, brReg());
+    logf("[cmd] br=L%d %02X\n", gBrIdx + 1, brReg());
   }
 
   else if (!strcasecmp(cmd, "loglevel") && args) {
@@ -2531,7 +2561,7 @@ void setup() {
   contrastLoad();
   if (gOledOk) contrastApply();
   logf("[oled] %s 0x%02X L%d=%02X\n", gOledOk ? "ok" : "fail", gOledAddr,
-       gBrIdx, brReg());
+       gBrIdx + 1, brReg());
 
   fontMount();          /* 字库从 font 分区 mmap，失败的话屏幕会显示方块 */
 
@@ -2685,6 +2715,7 @@ void loop() {
           case APP_BTCONF:    drawBtConf(); break;
           case APP_WIFICONF:  drawWifiConf(); break;
           case APP_TEXTIN:    drawTextInput(); break;
+          case APP_BRIGHT:    drawBrightness(); break;
           case APP_WIFI:
             if (gWfView == WF_SCAN)      drawWifiScan();
             else if (gWfView == WF_INFO) drawWifiInfo();
