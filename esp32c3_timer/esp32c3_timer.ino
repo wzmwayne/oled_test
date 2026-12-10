@@ -246,10 +246,11 @@ static void drawRect(int x0, int y0, int x1, int y1) {
   vline(y0, y1, x0); vline(y0, y1, x1);
 }
 
-static void flush() {                       /* 全屏，用于初始化/清屏 */
+static bool flush() {                       /* 全屏，用于初始化/清屏 */
   static const uint8_t win[6] = { 0x21, 0x00, 0x7F, 0x22, 0x00, 0x07 };
-  oledCmdSeq(win, sizeof(win));
-  i2cWrite(gOledAddr, 0x40, gBuf, sizeof(gBuf));
+  bool ok = i2cWrite(gOledAddr, 0x00, win, sizeof(win));
+  if (!i2cWrite(gOledAddr, 0x40, gBuf, sizeof(gBuf))) ok = false;
+  return ok;
 }
 
 /* 局部刷新：只发送和上一帧不同的页段。
@@ -258,12 +259,12 @@ static void flush() {                       /* 全屏，用于初始化/清屏 *
 static uint8_t gPrevBuf[SCREEN_W * SCREEN_H / 8];
 static bool    gPrevValid = false;
 
-static void flushDiff() {
+static bool flushDiff() {
   if (!gPrevValid) {
-    flush();
+    bool ok = flush();
     memcpy(gPrevBuf, gBuf, sizeof(gBuf));
     gPrevValid = true;
-    return;
+    return ok;
   }
   int pMin = 8, pMax = -1, xMin = SCREEN_W, xMax = -1;
   for (int p = 0; p < 8; p++) {
@@ -278,27 +279,30 @@ static void flushDiff() {
       }
     }
   }
-  if (pMax < 0) return;                    /* 画面没变，什么都不发 */
+  if (pMax < 0) return true;               /* 画面没变，什么都不发 */
   int len = xMax - xMin + 1;
+  bool all = true;
 
   if (len == SCREEN_W) {
     /* 整行宽：把页范围一次设成 pMin..pMax，横向寻址模式会自己从本页末尾
      * 跳到下一页开头，而 gBuf 正好是页优先连续排列 —— 一条命令 + 一次数据流发完。 */
     uint8_t win[6] = { 0x22, (uint8_t)pMin, (uint8_t)pMax,
                        0x21, 0x00, (uint8_t)(SCREEN_W - 1) };
-    oledCmdSeq(win, sizeof(win));
-    i2cWrite(gOledAddr, 0x40, &gBuf[pMin * SCREEN_W], (size_t)SCREEN_W * (pMax - pMin + 1));
+    if (!i2cWrite(gOledAddr, 0x00, win, sizeof(win))) all = false;
+    if (!i2cWrite(gOledAddr, 0x40, &gBuf[pMin * SCREEN_W],
+                  (size_t)SCREEN_W * (pMax - pMin + 1))) all = false;
   } else {
     /* 只改了一窄条：每页单独定位（页/列窗口在一条事务里发完），
      * 免得把整页 128 字节都重发一遍。 */
     for (int p = pMin; p <= pMax; p++) {
       uint8_t w[6] = { 0x22, (uint8_t)p, (uint8_t)p,
                        0x21, (uint8_t)xMin, (uint8_t)xMax };
-      oledCmdSeq(w, sizeof(w));
-      i2cWrite(gOledAddr, 0x40, &gBuf[p * SCREEN_W + xMin], len);
+      if (!i2cWrite(gOledAddr, 0x00, w, sizeof(w))) all = false;
+      if (!i2cWrite(gOledAddr, 0x40, &gBuf[p * SCREEN_W + xMin], len)) all = false;
     }
   }
   memcpy(gPrevBuf, gBuf, sizeof(gBuf));
+  return all;
 }
 
 /* ---- 掉线检测 / 自愈 ---- */
@@ -308,36 +312,82 @@ static void contrastApply();     /* 亮度（定义在下面） */
 static uint8_t  gOledFailStreak = 0;      /* 连续失败次数 */
 static uint32_t gOledRetryAt    = 0;      /* 下次尝试重连的时刻 */
 static uint16_t gOledBackoffMs  = 500;    /* 退避：500→1000→2000→4000→5000 */
+static uint8_t  gOledTries      = 0;      /* 本轮已重连尝试次数（3 次后动总线） */
 
 static void oledIoResult(bool ok) {
   if (ok) { gOledFailStreak = 0; return; }
   if (gOledFailStreak < 200) gOledFailStreak++;
   if (gOledFailStreak < 3 || !gOledOk) return;   /* 偶发一次不算掉线 */
   gOledOk = false;
+  gOledTries = 0;
   gOledRetryAt = millis() + gOledBackoffMs;
   logf("[oled] lost\n");
   toast("e:oled_lost", 1500);
 }
 
-/* 从掉线里恢复：重新找地址（0x3C/0x3D）→ 整段 re-init → 重设对比度 */
-static bool oledRecover() {
-  if (!i2cPing(gOledAddr)) {
-    /* 总线可能被从机拉住了：先把控制器拆掉重建一次 */
-    Wire.end();
-    Wire.begin(OLED_SDA, OLED_SCL, 100000);
-    Wire.setClock(gClock);
-    uint8_t prev = gOledAddr;
-    gOledAddr = 0x3C;
-    if (!i2cPing(0x3C)) {
-      gOledAddr = 0x3D;
-      if (!i2cPing(0x3D)) { gOledAddr = prev; return false; }
-    }
+/* 总线解卡：从机（或干扰）把 SDA 一直拉低时，I2C 控制器再发什么都没用。
+ * 用普通 GPIO 敲 9 个时钟再补一个 STOP，把从机的移位寄存器走完一帧。
+ * 注意：只有连续多次重连失败才做，动得太勤反而会把好好的总线搞坏。 */
+static void oledBusUnstick() {
+  Wire.end();
+  pinMode(OLED_SDA, INPUT_PULLUP);
+  pinMode(OLED_SCL, OUTPUT);
+  digitalWrite(OLED_SCL, HIGH);
+  delayMicroseconds(5);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(OLED_SCL, LOW);  delayMicroseconds(5);
+    digitalWrite(OLED_SCL, HIGH); delayMicroseconds(5);
   }
-  if (!oledInit()) return false;
+  /* 手工 STOP：SCL 高电平期间 SDA 由低变高 */
+  pinMode(OLED_SDA, OUTPUT);
+  digitalWrite(OLED_SDA, LOW);  delayMicroseconds(5);
+  digitalWrite(OLED_SCL, HIGH); delayMicroseconds(5);
+  digitalWrite(OLED_SDA, HIGH); delayMicroseconds(5);
+  pinMode(OLED_SDA, INPUT_PULLUP);
+  Wire.begin(OLED_SDA, OLED_SCL, 100000);
+  Wire.setClock(gClock);
+  delay(2);
+}
+
+/* 试一次：当前地址 -> 另一个地址；成功才返回 true */
+static bool oledTryInit(uint8_t *triedAddr, bool *pinged) {
+  *pinged = false;
+  if (i2cPing(gOledAddr)) {
+    *pinged = true;
+    if (oledInit()) return true;
+  }
+  uint8_t alt = (gOledAddr == 0x3C) ? 0x3D : 0x3C;
+  if (i2cPing(alt)) {
+    gOledAddr = alt;
+    *pinged = true;
+    *triedAddr = alt;
+    if (oledInit()) return true;
+  }
+  return false;
+}
+
+/* 从掉线里恢复。分级：前两次只重发初始化（模块刚上电，配置丢了）；
+ * 连续失败 3 次才动总线，避免每次按键都把 Wire 拆了重建。 */
+static bool oledRecover() {
+  uint8_t addr = gOledAddr;
+  bool pinged = false;
+  bool ok = oledTryInit(&addr, &pinged);
+  logf("[oled] rec try%u ping%d init%d\n",
+       (unsigned)gOledTries, pinged ? 1 : 0, ok ? 1 : 0);
+
+  if (!ok && (gOledTries % 3) == 2) {
+    oledBusUnstick();
+    logf("[oled] unstick\n");
+    ok = oledTryInit(&addr, &pinged);
+    gOledFailStreak = 0;
+  }
+  if (!ok) return false;
+
   contrastApply();          /* init 里用的是 OLED_CONTRAST，恢复成用户档位 */
   gPrevValid = false;       /* 显存是旧内容，下一帧整屏重画 */
   gOledFailStreak = 0;
   gOledBackoffMs = 500;
+  gOledTries = 0;
   return true;
 }
 
@@ -345,6 +395,10 @@ static bool oledRecover() {
 static void oledService(uint32_t now) {
   if (gOledOk) return;
   if ((int32_t)(now - gOledRetryAt) < 0) return;
+
+  if (gOledTries == 0) delay(30);   /* 刚掉线：给模块电源一点恢复时间 */
+  if (gOledTries < 200) gOledTries++;
+
   if (oledRecover()) {
     gOledOk = true;
     logf("[oled] back 0x%02X\n", gOledAddr);
@@ -356,14 +410,22 @@ static void oledService(uint32_t now) {
 }
 
 /* 按键时主动探一次：模块刚掉线时写操作可能还没发生，ping 更早发现 */
+static uint32_t gOledLastPing = 0;
+
 static void oledCheckNow() {
+  uint32_t now = millis();
+  if ((uint32_t)(now - gOledLastPing) < 120) return;   /* 连发按键不用每次都探 */
+  gOledLastPing = now;
+
   if (i2cPing(gOledAddr)) { gOledFailStreak = 0; return; }
   if (gOledOk) {
     gOledOk = false;
+    gOledTries = 0;
     logf("[oled] ping fail\n");
     toast("e:oled_lost", 1500);
   }
-  gOledRetryAt = 0;         /* 允许下一轮循环立刻重连 */
+  /* 允许重连提前到下一次循环，但不要打乱 3 次才动总线的节奏 */
+  if (gOledTries == 0) gOledRetryAt = now;
 }
 
 static bool oledInit() {
@@ -373,7 +435,8 @@ static bool oledInit() {
     0x81, OLED_CONTRAST, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0x2E, 0xAF
   };
   if (!i2cWrite(gOledAddr, 0x00, seq, sizeof(seq))) return false;
-  clearBuf(); flush();
+  clearBuf();
+  if (!flush()) return false;    /* 显存也写不进去就等于没初始化成功 */
   gPrevValid = false;
   return true;
 }

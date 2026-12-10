@@ -673,6 +673,8 @@ static void closeCurrent() {
   gSize = 0;
   gStart = gEnd = 0;
   gHistN = 0;
+  gPgValid = false;
+  gPgN = 0;
   gLines[0][0] = 0;
   for (int i = 0; i < RD_LINES; i++) { gLineLvl[i] = 0; gLineOff[i] = 0; }
 }
@@ -859,6 +861,7 @@ const char *rdTocName(int i) {
 bool rdGotoToc(int i) {
   if (!gOpen || i < 0 || i >= gTocN) return false;
   gHistN = 0;
+  gPgValid = false;          /* 换章了，页表缓存作废 */
   gStart = gTocOff[i];
   if (gStart >= gSize) gStart = 0;
   layout(gStart);
@@ -918,6 +921,36 @@ static uint32_t chapterStartScan(uint32_t pos) {
   return best;
 }
 
+/* ---- 章内页表缓存 ----
+ * 上一页没有历史栈时要从章首往后重排；同一章里连按 0 会把同一段重排好几遍。
+ * 这里把一章的页起点记下来（每页 4 字节），之后章内前后翻都是 O(1)。 */
+#define PG_CACHE_MAX 512
+static uint32_t gPg[PG_CACHE_MAX];
+static int      gPgN     = 0;
+static uint32_t gPgChap  = 0;
+static bool     gPgValid = false;
+
+void rdPageCacheReset() { gPgValid = false; gPgN = 0; gPgChap = 0; }
+
+/* 把 chap 这一章的所有页起点算出来（最多 PG_CACHE_MAX 页 / 250ms） */
+static void pgCacheBuild(uint32_t chap) {
+  gPgValid = false;
+  gPgN     = 0;
+  gPgChap  = chap;
+  uint32_t p = chap;
+  uint32_t t0 = millis();
+  while (p < gSize && gPgN < PG_CACHE_MAX) {
+    uint32_t nx = layout(p);
+    bool chapPage = (gLineLvl[0] >= 1 && gLineOff[0] == p);
+    if (p != chap && chapPage) break;          /* 下一页已经是下一章 */
+    gPg[gPgN++] = p;
+    if (nx <= p) break;
+    p = nx;
+    if ((uint32_t)(millis() - t0) > 250) break;  /* 章太长：先缓存到这儿 */
+  }
+  gPgValid = (gPgN > 0);
+}
+
 /* 本章起点：目录已覆盖就用目录（精确），否则回退扫描 */
 static uint32_t chapterStart(uint32_t pos) {
   if (rdTocCovers(pos)) {
@@ -941,16 +974,45 @@ void rdPrev() {
     return;
   }
 
-  /* 没有历史：只在"本章"内回扫，绝不从全书开头重排。
-   * 页边界不要求和上次完全一致，差一页无所谓；但大书从头扫要好几秒。 */
+  /* 没有历史：在本章内找上一页。
+   * 章内页表缓存过就直接查表（O(1)），同一章连按 0 不再重复排版。 */
   uint32_t target = gStart;
   uint32_t chap = chapterStart(target);
   if (target <= chap) {
     /* 正好停在章首：退到上一章起点再往后数 */
     if (chap == 0) return;
     chap = chapterStart(chap - 1);
+    target = chap + 1;                     /* 让下面至少能取到最后一页 */
   }
 
+  if (!gPgValid || gPgChap != chap) pgCacheBuild(chap);
+
+  if (gPgValid && gPgChap == chap) {
+    int idx = -1;
+    for (int i = 0; i < gPgN; i++) {
+      if (gPg[i] == target) { idx = i; break; }
+      if (gPg[i] > target)  break;
+    }
+    if (idx < 0) {                         /* 目标不在缓存里（多半是章尾） */
+      for (int i = 0; i < gPgN; i++) {
+        if (gPg[i] >= target) break;
+        idx = i;
+      }
+    }
+    if (idx > 0) {
+      gStart = gPg[idx - 1];
+      layout(gStart);
+      rdSaveProgress();
+      return;
+    }
+    if (idx == 0) {                        /* 已经在章内首页 */
+      layout(gStart);
+      rdSaveProgress();
+      return;
+    }
+  }
+
+  /* 缓存没覆盖到：退回逐页重排（带超时，别卡太久） */
   uint32_t cur = chap, prev = chap;
   uint32_t t0 = millis();
   while (cur < target) {
@@ -958,7 +1020,7 @@ void rdPrev() {
     if (nx <= cur) break;                  /* 防御：不前进就停 */
     prev = cur;
     cur = nx;
-    if ((uint32_t)(millis() - t0) > 400) break;   /* 超时就停在已算到的页 */
+    if ((uint32_t)(millis() - t0) > 400) break;
   }
   gStart = prev;
   layout(gStart);

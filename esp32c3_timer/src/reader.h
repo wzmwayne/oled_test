@@ -45,6 +45,7 @@ bool     rdTocCovers(uint32_t pos);   /* 目录是否已扫过 pos */
 bool     rdTocScanTo(uint32_t pos);   /* 阻塞补扫目录到 pos（调用方自己画加载提示） */
 void rdNext();
 void rdPrev();
+void rdPageCacheReset();              /* 章内页表缓存作废（换书/换章时） */
 void rdSaveProgress();
 void rdForget(const char *name);      /* 文件被删时清掉它的进度 */
 
