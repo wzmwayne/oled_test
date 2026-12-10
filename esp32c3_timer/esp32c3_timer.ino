@@ -2025,7 +2025,12 @@ static void handleKeys() {
 
   /* 息屏：只有长按 0 / 1 能唤醒 */
   if (gScreenOff) {
-    /* 息屏只禁用按键输入，RTC / 计时器 / 后台全部照常跑 */
+    /* 息屏只禁用按键输入，RTC / 计时器 / 后台全部照常跑。
+     * 但屏幕可以掉线：唤醒前先探一次，坏了就趁这次按键立刻重连，
+     * 免得"按了没反应、以为死机"（实际是屏没亮）。 */
+    for (int i = 0; i < KEY_N; i++) {
+      if (gEvt[i].shortPress || gEvt[i].longPress || gEvt[i].repeat) { oledCheckNow(); break; }
+    }
     if (gEvt[KEY_0].longPress || gEvt[KEY_1].longPress) wakeUp(WAKE_KEY);
     return;
   }
@@ -2283,8 +2288,8 @@ static void printInfo() {
   logf("info %s %uMHz fw%uKB heap%u\n", ESP.getChipModel(),
        (unsigned)ESP.getCpuFreqMHz(), (unsigned)(ESP.getSketchSize() / 1024),
        (unsigned)(ESP.getFreeHeap() / 1024));
-  logf("oled %s 0x%02X L%d i2cerr%u\n", gOledOk ? "ok" : "fail", gOledAddr,
-       gBrIdx, (unsigned)gI2cErr);
+  logf("oled %s 0x%02X L%d i2cerr%u fail%u\n", gOledOk ? "ok" : "fail", gOledAddr,
+       gBrIdx, (unsigned)gI2cErr, (unsigned)gOledFailStreak);
   if (gNowOk)
     logf("rtc %04u-%02u-%02u %02u:%02u:%02u w%d\n", gNow.year, gNow.month, gNow.day,
          gNow.hour, gNow.minute, gNow.second,
@@ -2343,8 +2348,8 @@ static void handleCmd(char *cmd) {
 
   if (!strcasecmp(cmd, "info")) printInfo();
   else if (!strcasecmp(cmd, "help") || !strcmp(cmd, "?")) {
-    logf("help: info|light on/off|contrast 1-5|settime Y-M-D H:M:S|"
-         "ntp|verbose|wifi|ls\n");
+    logf("help: info|light on/off|contrast 0-5|settime Y-M-D H:M:S|"
+         "oled reinit|ntp|verbose|wifi|ls\n");
   }
   else if (!strcasecmp(cmd, "light") && args) {
     if (!strcasecmp(args, "on")) screenWake(); else screenOff();
@@ -2356,6 +2361,20 @@ static void handleCmd(char *cmd) {
       logf("[cmd] %s\n", dsWriteTimeRaw(t) ? "写入成功" : "写入失败");
       rtcAnchorNow();
     } else logf("[cmd] settime Y-M-D H:M:S\n");
+  }
+  else if (!strcasecmp(cmd, "oled")) {
+    /* oled          看状态
+     * oled reinit   强制重新初始化（排查接触不良时用） */
+    if (args && !strcasecmp(args, "reinit")) {
+      gOledOk = false;
+      bool ok = oledRecover();
+      gOledOk = ok;
+      logf("[oled] reinit %s 0x%02X\n", ok ? "ok" : "fail", gOledAddr);
+    } else {
+      logf("oled %s 0x%02X ping%d fail%u i2cerr%u backoff%ums\n",
+           gOledOk ? "ok" : "fail", gOledAddr, i2cPing(gOledAddr) ? 1 : 0,
+           (unsigned)gOledFailStreak, (unsigned)gI2cErr, (unsigned)gOledBackoffMs);
+    }
   }
   else if (!strcasecmp(cmd, "ntp")) {
     /* 和 WiFi 应用里"立即校时"一样：连上才能发 SNTP */
